@@ -1,0 +1,4 @@
+mods/*/gpui-kit.d.ts
+mods/*/__pycache__/
+*.pyc
+.DS_Store

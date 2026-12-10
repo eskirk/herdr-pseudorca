@@ -1,0 +1,13 @@
+{
+  "name": "herdr-pseudorca-terminal-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/board.js && node --check src/mouse.js && node --check src/commands.js && node --check src/model.js && node --check src/store.js && node --check src/feature-root.js && node --check src/feature-creation.js && node --check src/attention.js && node --check src/agent-status-event.js && node --check src/open-board.js && node --check src/fork-pane.js && node --check src/fork-pi-session-action.js"
+  },
+  "pi": {
+    "extensions": ["./src/fork-pane.js"]
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Feature tabs",
+  "palette": [
+    { "title": "New markdown file…", "command": "feature-tabs.new-markdown" }
+  ]
+}

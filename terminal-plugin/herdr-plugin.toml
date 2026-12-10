@@ -1,0 +1,28 @@
+id = "herdr.feature-workspaces"
+name = "Feature Workspaces"
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+description = "Group worktrees across repositories, track PRs and agent attention, and open shared feature roots"
+platforms = ["macos", "linux"]
+
+[[actions]]
+id = "open-board"
+title = "Feature workspaces"
+contexts = ["workspace"]
+command = ["node", "src/open-board.js"]
+
+[[actions]]
+id = "fork-pi-session"
+title = "Fork Pi session into a new pane"
+contexts = ["workspace"]
+command = ["node", "src/fork-pi-session-action.js"]
+
+[[panes]]
+id = "board"
+title = "Feature workspaces"
+placement = "overlay"
+command = ["node", "src/board.js"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["node", "src/agent-status-event.js"]
