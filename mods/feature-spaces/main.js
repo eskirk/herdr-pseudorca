@@ -2,9 +2,9 @@ import { View, div, svg } from "gpui-kit";
 import { HoverCard, Input, InputState, h_flex, v_flex } from "gpui-base";
 import { agents, checking, focused, layoutOptions, nextCommand, notify, openOverlay, panes, props, run, shared, spaces, terminals, theme, window } from "herdr";
 import {
-  CLEAR_SELECTION_KEY, aggregatePullRequestStatus, applyDragDrop, applyFeatureReorder, attentionForSpaces,
-  basename, computeHerdrMovePlan, computeSpaceSelection, consumePendingSpaceParent, descendantIds,
-  ensureFeatureContext, featureTree, fetchPullRequestForPath, folderDescendantSpaceIds, forkPiSessionInHerdr,
+  CLEAR_SELECTION_KEY, PENDING_SPACE_PARENT_KEY, aggregatePullRequestStatus, applyDragDrop, applyFeatureReorder,
+  basename, computeHerdrMovePlan, computeSpaceSelection, consumePendingSpaceParent,
+  ensureFeatureContext, featureTree, fetchPullRequestForPath, forkPiSessionInHerdr,
   formatActivityAge, latestActivityForSpaces, listRepositoryWorktrees, newSpaceAgentArgs, normalizePath, otherSpacesTree,
   pathKey, preferences, readRegistry, renameFeature, renameSpaceFolder, savePreferences, setSpacesPinned,
   shouldCheckBranchPR, statePathFrom, trackActivity, wouldIntroduceCycle,
@@ -68,6 +68,162 @@ function findSpace(path, allSpaces, allPanes) {
     }));
     return { space, score };
   }).filter((item) => Number.isFinite(item.score)).sort((a, b) => a.score - b.score)[0]?.space ?? null;
+}
+
+// builds O(1) lookup tables once per render to avoid quadratic scans over spaces, panes, and agents
+function buildRenderIndex(allSpaces, allPanes, allAgents, worktreeDetails) {
+  const spaceById = new Map();
+  const tabToSpace = new Map();
+  for (const space of allSpaces) {
+    spaceById.set(space.id, space);
+    for (const tab of space.tabs ?? []) tabToSpace.set(tab.id, space.id);
+  }
+
+  const cwdBySpace = new Map();
+  const paneBranchBySpace = new Map();
+  for (const pane of allPanes) {
+    const spaceId = tabToSpace.get(pane.tab);
+    if (!spaceId) continue;
+    if (pane.cwd && !cwdBySpace.has(spaceId)) cwdBySpace.set(spaceId, normalizePath(pane.cwd));
+    if (pane.branch && !paneBranchBySpace.has(spaceId)) paneBranchBySpace.set(spaceId, pane.branch);
+  }
+
+  const placeBySpace = new Map();
+  const branchBySpace = new Map();
+  const exactSpaceByPath = new Map();
+  const spaceLocations = [];
+  for (const space of allSpaces) {
+    const location = cwdBySpace.get(space.id) || normalizePath(space.folder);
+    placeBySpace.set(space.id, location);
+    const branch = space.branch
+      || paneBranchBySpace.get(space.id)
+      || worktreeDetails.get(pathKey(location || space.folder))?.branch
+      || null;
+    branchBySpace.set(space.id, branch);
+    const folderKey = pathKey(space.folder);
+    const placeKey = pathKey(location);
+    if (folderKey && !exactSpaceByPath.has(folderKey)) exactSpaceByPath.set(folderKey, space);
+    if (placeKey && !exactSpaceByPath.has(placeKey)) exactSpaceByPath.set(placeKey, space);
+    if (folderKey || placeKey) spaceLocations.push({ space, folderKey, placeKey });
+  }
+
+  const findCache = new Map();
+  const findSpaceByPath = (path) => {
+    const target = pathKey(path);
+    if (!target) return null;
+    if (findCache.has(target)) return findCache.get(target);
+    const exact = exactSpaceByPath.get(target);
+    if (exact) {
+      findCache.set(target, exact);
+      return exact;
+    }
+    let bestSpace = null;
+    let bestScore = Infinity;
+    const prefix = `${target}/`;
+    for (const entry of spaceLocations) {
+      let score = Infinity;
+      if (entry.folderKey && entry.folderKey.startsWith(prefix)) {
+        score = Math.min(score, entry.folderKey.length - target.length);
+      }
+      if (entry.placeKey && entry.placeKey.startsWith(prefix)) {
+        score = Math.min(score, entry.placeKey.length - target.length);
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestSpace = entry.space;
+      }
+    }
+    findCache.set(target, bestSpace);
+    return bestSpace;
+  };
+
+  const waitingBySpace = new Map();
+  const workingBySpace = new Map();
+  for (const agent of allAgents) {
+    if (!agent?.space) continue;
+    if (agent.status === "blocked" || agent.status === "done") {
+      const list = waitingBySpace.get(agent.space) ?? [];
+      list.push(agent);
+      waitingBySpace.set(agent.space, list);
+    } else if (agent.status === "working") {
+      const list = workingBySpace.get(agent.space) ?? [];
+      list.push(agent);
+      workingBySpace.set(agent.space, list);
+    }
+  }
+  const sortWaiting = (a, b) => Number(b.status === "blocked") - Number(a.status === "blocked") || Number(b.seq ?? 0) - Number(a.seq ?? 0);
+  const sortWorking = (a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0);
+  for (const list of waitingBySpace.values()) if (list.length > 1) list.sort(sortWaiting);
+  for (const list of workingBySpace.values()) if (list.length > 1) list.sort(sortWorking);
+
+  const emptyAttention = { status: null, count: 0, agent: null, working: false, workingCount: 0, workingAgent: null };
+  const attentionFor = (spaceIds) => {
+    if (!spaceIds?.length) return emptyAttention;
+    let waitingCount = 0;
+    let bestWaiting = null;
+    let workingCount = 0;
+    let bestWorking = null;
+    let anySpaceWorking = false;
+    let anySpaceBlocked = false;
+    let anySpaceDone = false;
+    const seen = spaceIds.length > 1 ? new Set() : null;
+    for (const id of spaceIds) {
+      if (!id) continue;
+      if (seen) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      const space = spaceById.get(id);
+      if (space) {
+        if (space.status === "working") anySpaceWorking = true;
+        else if (space.status === "blocked") anySpaceBlocked = true;
+        else if (space.status === "done") anySpaceDone = true;
+      }
+      const waiting = waitingBySpace.get(id);
+      if (waiting?.length) {
+        waitingCount += waiting.length;
+        const top = waiting[0];
+        if (!bestWaiting || sortWaiting(top, bestWaiting) < 0) bestWaiting = top;
+      }
+      const running = workingBySpace.get(id);
+      if (running?.length) {
+        workingCount += running.length;
+        const top = running[0];
+        if (!bestWorking || sortWorking(top, bestWorking) < 0) bestWorking = top;
+      }
+    }
+    const working = workingCount > 0 || anySpaceWorking;
+    const resolvedWorkingCount = workingCount || (anySpaceWorking ? 1 : 0);
+    if (bestWaiting) {
+      return { status: bestWaiting.status, count: waitingCount, agent: bestWaiting, working, workingCount: resolvedWorkingCount, workingAgent: bestWorking };
+    }
+    if (anySpaceBlocked) return { status: "blocked", count: 1, agent: null, working, workingCount: resolvedWorkingCount, workingAgent: bestWorking };
+    if (anySpaceDone) return { status: "done", count: 1, agent: null, working, workingCount: resolvedWorkingCount, workingAgent: bestWorking };
+    return working ? { status: null, count: 0, agent: null, working: true, workingCount: resolvedWorkingCount, workingAgent: bestWorking } : emptyAttention;
+  };
+
+  return {
+    placeFor: (space) => (space ? (placeBySpace.get(space.id) ?? normalizePath(space.folder)) : ""),
+    branchFor: (space) => (space ? (branchBySpace.get(space.id) ?? null) : null),
+    findSpace: findSpaceByPath,
+    attentionFor,
+  };
+}
+
+function collectDescendantIds(rootId, childrenMap, filterSet = null) {
+  const result = [];
+  const visited = new Set([rootId]);
+  const walk = (id) => {
+    for (const child of childrenMap.get(id) ?? []) {
+      const childId = typeof child === "string" ? child : child.id;
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      if (!filterSet || filterSet.has(childId)) result.push(childId);
+      walk(childId);
+    }
+  };
+  walk(rootId);
+  return result;
 }
 
 function memberLabel(path, worktree) {
@@ -146,8 +302,11 @@ export default class FeatureSpaces extends View {
     this.worktreeDetails = new Map();
     this.prCache = new Map();
     this.prInFlight = new Set();
+    this.activePrCardId = null;
     this.copiedPrUrl = null;
     this.copiedPrTimer = null;
+    this.activityPersistTimer = null;
+    this.activityDirty = false;
     this.loading = false;
     this.error = null;
     this.creatingContext = new Set();
@@ -174,10 +333,16 @@ export default class FeatureSpaces extends View {
     if (!this.activityState || typeof this.activityState !== "object" || Array.isArray(this.activityState)) {
       this.activityState = {};
     }
+    this.activityBySpace = new Map();
+    for (const [spaceId, entry] of Object.entries(this.activityState.spaces ?? {})) {
+      const at = Number(entry?.at ?? 0);
+      if (Number.isFinite(at) && at > 0) this.activityBySpace.set(spaceId, at);
+    }
     if (checking()) return;
     this.loadFeatures(cx);
+    cx.timer.after(200, (cx) => this.syncActivity(cx));
     cx.timer.every(300, (cx) => {
-      const attached = consumePendingSpaceParent(spaces());
+      const attached = shared(PENDING_SPACE_PARENT_KEY) ? consumePendingSpaceParent(spaces()) : null;
       let changed = Boolean(attached);
       if (attached?.parentId) {
         if (this.collapsedSpaces.delete(attached.parentId)) {
@@ -196,6 +361,10 @@ export default class FeatureSpaces extends View {
         }
       }
       if (changed) cx.notify();
+    });
+    cx.timer.every(3000, (cx) => {
+      if (!window()?.visible) return;
+      this.syncActivity(cx);
     });
     cx.timer.every(15000, (cx) => {
       if (!window()?.visible) return;
@@ -229,6 +398,49 @@ export default class FeatureSpaces extends View {
         }
       }
     });
+  }
+
+  close() {
+    this.copiedPrTimer?.cancel();
+    this.copiedPrTimer = null;
+    this.activityPersistTimer?.cancel();
+    this.activityPersistTimer = null;
+    if (this.activityDirty) {
+      this.activityDirty = false;
+      try { localStorage.setItem("feature-spaces.activity", JSON.stringify(this.activityState)); } catch {}
+    }
+  }
+
+  // keeps terminal polling and localStorage persistence off the synchronous render path
+  syncActivity(cx) {
+    const tracked = trackActivity(this.activityState, {
+      spaces: spaces(),
+      agents: agents(),
+      panes: panes(),
+      terminals: terminals(),
+      now: Date.now(),
+    });
+    this.activityState = tracked.state;
+    const prevMap = this.activityBySpace;
+    let mapChanged = tracked.changed || prevMap.size !== tracked.activityBySpace.size;
+    if (!mapChanged) {
+      for (const [id, at] of tracked.activityBySpace) {
+        if (prevMap.get(id) !== at) { mapChanged = true; break; }
+      }
+    }
+    this.activityBySpace = tracked.activityBySpace;
+    if (tracked.changed) {
+      this.activityDirty = true;
+      if (!this.activityPersistTimer) {
+        this.activityPersistTimer = cx.timer.after(3000, () => {
+          this.activityPersistTimer = null;
+          if (!this.activityDirty) return;
+          this.activityDirty = false;
+          try { localStorage.setItem("feature-spaces.activity", JSON.stringify(this.activityState)); } catch {}
+        });
+      }
+    }
+    if (mapChanged) cx.notify();
   }
 
   slug(name) {
@@ -952,6 +1164,12 @@ export default class FeatureSpaces extends View {
 
     const trigger = h_flex().id(`${id}-trigger`).h(20).px(4).gap(3).flex_none().items_center().justify_center()
       .rounded(5).cursor_pointer().hover((style) => style.bg(t.hover))
+      .on_hover((over, cx) => {
+        if (over && this.activePrCardId !== id) {
+          this.activePrCardId = id;
+          cx.notify();
+        }
+      })
       .on_mouse_down("left", stopEvent)
       .on_click((_event, cx) => {
         cx.stop_propagation();
@@ -961,74 +1179,76 @@ export default class FeatureSpaces extends View {
       .when(Boolean(checkStyle), (el) => el.child(svg(checkStyle.icon).size(10).flex_none().text_color(checkStyle.color)))
       .when(prs.length > 1, (el) => el.child(div().text_size(9.5).text_color(t.dim).child(String(prs.length))));
 
-    const prRows = prs.map((pr, index) => {
-      const style = PR_STYLE[pr.statusKind] ?? PR_STYLE.open;
-      const check = CHECK_STYLE[pr.checksState] ?? null;
-      const reviewText = REVIEW_LABELS[pr.reviewDecision] ?? "";
-      const stateTag = pr.statusKind !== "open" ? style.label : reviewText;
-      const copied = this.copiedPrUrl === pr.url;
-      return v_flex().id(`${id}-item-${index}`).w_full().min_w(0).gap(3).py(4)
-        .child(h_flex().w_full().min_w(0).gap(6).items_center()
-          .child(svg(style.icon).size(13).flex_none().text_color(style.color))
-          .child(h_flex().id(`${id}-link-${index}`).flex_1().min_w(0).overflow_hidden().items_center()
-            .cursor_pointer().text_color(t.foreground).hover((s) => s.text_color(t.accent))
-            .on_mouse_down("left", stopEvent)
-            .on_click((_event, cx) => {
-              cx.stop_propagation();
-              cx.open_url(pr.url);
-            })
-            .child(div().w_full().min_w(0).truncate().text_size(12).font_medium().underline().child(pr.title)))
-          .child(h_flex().id(`${id}-copy-${index}`).w(22).h(22).flex_none().items_center().justify_center()
-            .rounded(5).cursor_pointer()
-            .text_color(copied ? "#3fb950" : t.dim)
-            .hover((s) => s.bg(t.hover).text_color(copied ? "#3fb950" : t.foreground))
-            .tooltip(copied ? "Copied PR link" : "Copy PR link")
-            .on_mouse_down("left", stopEvent)
-            .on_click((_event, cx) => {
-              cx.stop_propagation();
-              this.copyPullUrl(pr.url, cx);
-            })
-            .child(svg(copied ? "mods/workspace-chrome/check.svg" : "mods/feature-spaces/copy.svg").size(12))))
-        .child(h_flex().w_full().min_w(0).pl(20).gap(6).items_center().text_size(11).text_color(t.dim)
-          .child(`PR #${pr.number}`)
-          .when(Boolean(check), (el) => el.child(
-            div().tooltip(checkSummary(pr)).child(svg(check.icon).size(12).flex_none().text_color(check.color)),
+    const buildCard = () => {
+      const prRows = prs.map((pr, index) => {
+        const style = PR_STYLE[pr.statusKind] ?? PR_STYLE.open;
+        const check = CHECK_STYLE[pr.checksState] ?? null;
+        const reviewText = REVIEW_LABELS[pr.reviewDecision] ?? "";
+        const stateTag = pr.statusKind !== "open" ? style.label : reviewText;
+        const copied = this.copiedPrUrl === pr.url;
+        return v_flex().id(`${id}-item-${index}`).w_full().min_w(0).gap(3).py(4)
+          .child(h_flex().w_full().min_w(0).gap(6).items_center()
+            .child(svg(style.icon).size(13).flex_none().text_color(style.color))
+            .child(h_flex().id(`${id}-link-${index}`).flex_1().min_w(0).overflow_hidden().items_center()
+              .cursor_pointer().text_color(t.foreground).hover((s) => s.text_color(t.accent))
+              .on_mouse_down("left", stopEvent)
+              .on_click((_event, cx) => {
+                cx.stop_propagation();
+                cx.open_url(pr.url);
+              })
+              .child(div().w_full().min_w(0).truncate().text_size(12).font_medium().underline().child(pr.title)))
+            .child(h_flex().id(`${id}-copy-${index}`).w(22).h(22).flex_none().items_center().justify_center()
+              .rounded(5).cursor_pointer()
+              .text_color(copied ? "#3fb950" : t.dim)
+              .hover((s) => s.bg(t.hover).text_color(copied ? "#3fb950" : t.foreground))
+              .tooltip(copied ? "Copied PR link" : "Copy PR link")
+              .on_mouse_down("left", stopEvent)
+              .on_click((_event, cx) => {
+                cx.stop_propagation();
+                this.copyPullUrl(pr.url, cx);
+              })
+              .child(svg(copied ? "mods/workspace-chrome/check.svg" : "mods/feature-spaces/copy.svg").size(12))))
+          .child(h_flex().w_full().min_w(0).pl(20).gap(6).items_center().text_size(11).text_color(t.dim)
+            .child(`PR #${pr.number}`)
+            .when(Boolean(check), (el) => el.child(
+              div().tooltip(checkSummary(pr)).child(svg(check.icon).size(12).flex_none().text_color(check.color)),
+            ))
+            .when(Boolean(pr.repo), (el) => el.child(div().flex_1().min_w(0).truncate().child(`· ${pr.repo}`)))
+            .when(Boolean(stateTag), (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised)
+              .text_size(9.5).text_color(pr.reviewDecision === "CHANGES_REQUESTED" ? "#f85149" : pr.reviewDecision === "APPROVED" ? "#3fb950" : t.muted)
+              .child(stateTag))))
+          .when(pr.checksState === "failing", (el) => el.child(
+            div().pl(20).truncate().text_size(10).text_color("#f85149")
+              .child(pr.failingChecks.length ? `Actions failing: ${pr.failingChecks.join(", ")}` : `Actions failing (${pr.failedCount})`),
           ))
-          .when(Boolean(pr.repo), (el) => el.child(div().flex_1().min_w(0).truncate().child(`· ${pr.repo}`)))
-          .when(Boolean(stateTag), (el) => el.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised)
-            .text_size(9.5).text_color(pr.reviewDecision === "CHANGES_REQUESTED" ? "#f85149" : pr.reviewDecision === "APPROVED" ? "#3fb950" : t.muted)
-            .child(stateTag))))
-        .when(pr.checksState === "failing", (el) => el.child(
-          div().pl(20).truncate().text_size(10).text_color("#f85149")
-            .child(pr.failingChecks.length ? `Actions failing: ${pr.failingChecks.join(", ")}` : `Actions failing (${pr.failedCount})`),
-        ))
-        .when(pr.checksState === "pending", (el) => el.child(
-          div().pl(20).truncate().text_size(10).text_color("#d29922")
-            .child(`Actions running (${pr.pendingCount} pending)`),
-        ));
-    });
+          .when(pr.checksState === "pending", (el) => el.child(
+            div().pl(20).truncate().text_size(10).text_color("#d29922")
+              .child(`Actions running (${pr.pendingCount} pending)`),
+          ));
+      });
 
-    const card = v_flex().id(`${id}-card`).w(340).p(12).gap(6).rounded(10)
-      .border_1().border_color(t.border).bg(t.popover).shadow_lg().text_color(t.foreground)
-      .on_mouse_down("left", stopEvent)
-      .on_click(stopEvent)
-      .child(div().truncate().text_size(12.5).font_semibold().child(title))
-      .when(Boolean(subtitle), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(subtitle)))
-      .child(h_flex().pt(4).pb(2).gap(6).items_center().text_size(10).font_semibold().text_color(t.dim)
-        .child(svg("mods/feature-spaces/pr-open.svg").size(11).text_color(t.dim))
-        .child(div().flex_1().child(`REVIEWS · ${prs.length}`))
-        .child(h_flex().id(`${id}-refresh`).size(20).items_center().justify_center().rounded(5).cursor_pointer()
-          .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh PR status")
-          .on_mouse_down("left", stopEvent)
-          .on_click((_event, cx) => {
-            cx.stop_propagation();
-            this.refreshPullRequests(cx, true, refreshTargets);
-          })
-          .child(svg("mods/feature-spaces/refresh-cw.svg").size(11))))
-      .children(prRows);
+      return v_flex().id(`${id}-card`).w(340).p(12).gap(6).rounded(10)
+        .border_1().border_color(t.border).bg(t.popover).shadow_lg().text_color(t.foreground)
+        .on_mouse_down("left", stopEvent)
+        .on_click(stopEvent)
+        .child(div().truncate().text_size(12.5).font_semibold().child(title))
+        .when(Boolean(subtitle), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(subtitle)))
+        .child(h_flex().pt(4).pb(2).gap(6).items_center().text_size(10).font_semibold().text_color(t.dim)
+          .child(svg("mods/feature-spaces/pr-open.svg").size(11).text_color(t.dim))
+          .child(div().flex_1().child(`REVIEWS · ${prs.length}`))
+          .child(h_flex().id(`${id}-refresh`).size(20).items_center().justify_center().rounded(5).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh PR status")
+            .on_mouse_down("left", stopEvent)
+            .on_click((_event, cx) => {
+              cx.stop_propagation();
+              this.refreshPullRequests(cx, true, refreshTargets);
+            })
+            .child(svg("mods/feature-spaces/refresh-cw.svg").size(11))))
+        .children(prRows);
+    };
 
     return HoverCard.new(id).anchor("left_center").open_delay(180).close_delay(280)
-      .trigger(trigger).content(card);
+      .trigger(trigger).content(this.activePrCardId === id ? buildCard() : div());
   }
 
   activityAge(at, now, t) {
@@ -1212,7 +1432,7 @@ export default class FeatureSpaces extends View {
     return children;
   }
 
-  renderNestedSpaceChildren(parentId, baseDepth, leadLines, childrenByParent, allSpaces, allPanes, allAgents, activityBySpace, now, t, ui, visited) {
+  renderNestedSpaceChildren(parentId, baseDepth, leadLines, childrenByParent, idx, activityBySpace, now, t, ui, visited) {
     const rows = [];
     const children = childrenByParent.get(parentId) ?? [];
     children.forEach((child, index) => {
@@ -1222,11 +1442,11 @@ export default class FeatureSpaces extends View {
       const grandChildren = (childrenByParent.get(child.id) ?? []).filter((item) => !visited.has(item.id));
       const hasChildren = grandChildren.length > 0;
       const collapsed = this.collapsedSpaces.has(child.id);
-      const nestedIds = collapsed ? descendantIds(child.id, allSpaces, ui.spaceParents) : [];
-      const attention = attentionForSpaces([child.id, ...nestedIds], allSpaces, allAgents);
+      const nestedIds = collapsed ? collectDescendantIds(child.id, childrenByParent) : [];
+      const attention = idx.attentionFor([child.id, ...nestedIds]);
       const activityAt = latestActivityForSpaces([child.id, ...nestedIds], activityBySpace);
       const lines = [...leadLines, isLast ? "└" : "├"];
-      rows.push(this.spaceRow(child, allPanes, t, ui, {
+      rows.push(this.spaceRow(child, idx, t, ui, {
         depth: baseDepth,
         lines,
         hasChildren,
@@ -1239,7 +1459,7 @@ export default class FeatureSpaces extends View {
       }));
       if (!collapsed && hasChildren) {
         rows.push(...this.renderNestedSpaceChildren(
-          child.id, baseDepth + 1, [...leadLines, isLast ? "" : "│"], childrenByParent, allSpaces, allPanes, allAgents, activityBySpace, now, t, ui, visited,
+          child.id, baseDepth + 1, [...leadLines, isLast ? "" : "│"], childrenByParent, idx, activityBySpace, now, t, ui, visited,
         ));
       }
     });
@@ -1329,20 +1549,9 @@ export default class FeatureSpaces extends View {
     const allSpaces = spaces();
     const allPanes = panes();
     const allAgents = agents();
-    const allTerminals = terminals();
     const now = Date.now();
-    const tracked = trackActivity(this.activityState, {
-      spaces: allSpaces,
-      agents: allAgents,
-      panes: allPanes,
-      terminals: allTerminals,
-      now,
-    });
-    this.activityState = tracked.state;
-    if (tracked.changed) {
-      try { localStorage.setItem("feature-spaces.activity", JSON.stringify(this.activityState)); } catch {}
-    }
-    const activityBySpace = tracked.activityBySpace;
+    const idx = buildRenderIndex(allSpaces, allPanes, allAgents, this.worktreeDetails);
+    const activityBySpace = this.activityBySpace;
     const ui = preferences();
     // sync selection cleanup if an overlay cleared it or a space closed
     const clearSeq = Number(shared(CLEAR_SELECTION_KEY) ?? 0);
@@ -1350,9 +1559,11 @@ export default class FeatureSpaces extends View {
       this.lastClearSelectionSeq = clearSeq;
       this.selectedSpaceIds.clear();
     }
-    const liveSpaceIds = new Set(allSpaces.map((space) => space.id));
-    for (const id of [...this.selectedSpaceIds]) {
-      if (!liveSpaceIds.has(id)) this.selectedSpaceIds.delete(id);
+    if (this.selectedSpaceIds.size) {
+      const liveSpaceIds = new Set(allSpaces.map((space) => space.id));
+      for (const id of [...this.selectedSpaceIds]) {
+        if (!liveSpaceIds.has(id)) this.selectedSpaceIds.delete(id);
+      }
     }
     this.visibleSpaceIds = [];
     this.spacePathById = new Map();
@@ -1366,6 +1577,16 @@ export default class FeatureSpaces extends View {
       ui.spaceOrder,
       this.features.map((feature) => feature.id),
     );
+    const featureChildrenMap = new Map();
+    const featuresById = new Map(this.features.map((feature) => [feature.id, feature]));
+    for (const feature of this.features) {
+      const parentId = ui.featureParents[feature.id] ?? feature.parentId;
+      if (parentId && parentId !== feature.id && featuresById.has(parentId)) {
+        const list = featureChildrenMap.get(parentId) ?? [];
+        list.push(feature.id);
+        featureChildrenMap.set(parentId, list);
+      }
+    }
     const assigned = new Set();
     const rows = [];
     rows.push(h_flex().h(28).flex_none().px(8).items_center().text_size(10.5).text_color(t.dim)
@@ -1376,21 +1597,21 @@ export default class FeatureSpaces extends View {
     for (const feature of this.features) {
       const ids = [];
       const contextPath = normalizePath(feature.rootPath);
-      const contextSpace = contextPath ? findSpace(contextPath, allSpaces, allPanes) : null;
+      const contextSpace = contextPath ? idx.findSpace(contextPath) : null;
       if (contextSpace) {
         ids.push(contextSpace.id);
         assigned.add(contextSpace.id);
-        for (const childId of descendantIds(contextSpace.id, allSpaces, ui.spaceParents)) {
+        for (const childId of collectDescendantIds(contextSpace.id, childrenByParent)) {
           ids.push(childId);
           assigned.add(childId);
         }
       }
       for (const path of feature.worktrees ?? []) {
-        const space = findSpace(path, allSpaces, allPanes);
+        const space = idx.findSpace(path);
         if (space) {
           ids.push(space.id);
           assigned.add(space.id);
-          for (const childId of descendantIds(space.id, allSpaces, ui.spaceParents)) {
+          for (const childId of collectDescendantIds(space.id, childrenByParent)) {
             ids.push(childId);
             assigned.add(childId);
           }
@@ -1401,7 +1622,7 @@ export default class FeatureSpaces extends View {
           ids.push(directChild.id);
           assigned.add(directChild.id);
         }
-        for (const childId of descendantIds(directChild.id, allSpaces, ui.spaceParents)) {
+        for (const childId of collectDescendantIds(directChild.id, childrenByParent)) {
           if (!assigned.has(childId)) {
             ids.push(childId);
             assigned.add(childId);
@@ -1411,7 +1632,6 @@ export default class FeatureSpaces extends View {
       featureSpaceMap.set(feature.id, ids);
     }
 
-    const featuresById = new Map(this.features.map((feature) => [feature.id, feature]));
     const orderedFeatures = featureTree(this.features, ui.featureParents, pinnedFeatures, this.collapsed, ui.featureOrder);
     this.visibleFeatureIds = orderedFeatures.map((entry) => entry.feature.id);
     for (const { feature, depth, lines } of orderedFeatures) {
@@ -1420,15 +1640,15 @@ export default class FeatureSpaces extends View {
       const issue = ui.featureIssues[feature.id] ?? null;
       const multiRepository = this.featureRepositoryCount(feature) > 1;
       const rootPath = normalizePath(feature.rootPath);
-      const contextSpace = rootPath ? findSpace(rootPath, allSpaces, allPanes) : null;
-      const members = worktrees.map((path) => ({ path, space: findSpace(path, allSpaces, allPanes) }))
+      const contextSpace = rootPath ? idx.findSpace(rootPath) : null;
+      const members = worktrees.map((path) => ({ path, space: idx.findSpace(path) }))
         .sort((a, b) => Number(pinnedSpaces.has(b.space?.id)) - Number(pinnedSpaces.has(a.space?.id)));
-      const childFeatureIds = descendantIds(feature.id, this.features, ui.featureParents, (item) => item.parentId);
+      const childFeatureIds = collectDescendantIds(feature.id, featureChildrenMap);
       const groupSpaceIds = [
         ...(featureSpaceMap.get(feature.id) ?? []),
         ...childFeatureIds.flatMap((id) => featureSpaceMap.get(id) ?? []),
       ];
-      const groupAttention = attentionForSpaces(groupSpaceIds, allSpaces, allAgents);
+      const groupAttention = idx.attentionFor(groupSpaceIds);
       const groupActivityAt = latestActivityForSpaces(groupSpaceIds, activityBySpace);
       const prFeatures = [feature, ...childFeatureIds.map((id) => featuresById.get(id)).filter(Boolean)];
       const groupPrs = [];
@@ -1457,8 +1677,8 @@ export default class FeatureSpaces extends View {
         const contextChildSpaces = contextSpace ? (childrenByParent.get(contextSpace.id) ?? []).filter((child) => child.id !== contextSpace.id) : [];
         const contextHasChildren = contextChildSpaces.length > 0;
         const contextCollapsed = Boolean(contextSpace) && this.collapsedSpaces.has(contextSpace.id);
-        const contextNestedIds = contextSpace && contextCollapsed ? descendantIds(contextSpace.id, allSpaces, ui.spaceParents) : [];
-        const contextAttention = contextSpace ? attentionForSpaces([contextSpace.id, ...contextNestedIds], allSpaces, allAgents) : null;
+        const contextNestedIds = contextSpace && contextCollapsed ? collectDescendantIds(contextSpace.id, childrenByParent) : [];
+        const contextAttention = contextSpace ? idx.attentionFor([contextSpace.id, ...contextNestedIds]) : null;
         const contextActivityAt = contextSpace ? latestActivityForSpaces([contextSpace.id, ...contextNestedIds], activityBySpace) : null;
         rows.push(this.featureRow(
           feature,
@@ -1475,19 +1695,19 @@ export default class FeatureSpaces extends View {
         ));
         if (contextSpace && contextHasChildren && !contextCollapsed) {
           rows.push(...this.renderNestedSpaceChildren(
-            contextSpace.id, depth + 1, [], childrenByParent, allSpaces, allPanes, allAgents, activityBySpace, now, t, ui, new Set([contextSpace.id]),
+            contextSpace.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([contextSpace.id]),
           ));
         }
       }
       for (const { path, space } of members) {
         const worktree = this.worktreeDetails.get(pathKey(path));
-        const branch = spaceBranch(space, allPanes, this.worktreeDetails) || worktree?.branch || null;
+        const branch = idx.branchFor(space) || worktree?.branch || null;
         const label = memberLabel(path, worktree);
         const childSpaces = space ? (childrenByParent.get(space.id) ?? []).filter((child) => child.id !== space.id) : [];
         const hasChildren = childSpaces.length > 0;
         const spaceCollapsed = Boolean(space) && this.collapsedSpaces.has(space.id);
-        const memberNestedIds = space && spaceCollapsed ? descendantIds(space.id, allSpaces, ui.spaceParents) : [];
-        const memberAttention = space ? attentionForSpaces([space.id, ...memberNestedIds], allSpaces, allAgents) : null;
+        const memberNestedIds = space && spaceCollapsed ? collectDescendantIds(space.id, childrenByParent) : [];
+        const memberAttention = space ? idx.attentionFor([space.id, ...memberNestedIds]) : null;
         const memberActivityAt = space ? latestActivityForSpaces([space.id, ...memberNestedIds], activityBySpace) : null;
         const memberPr = this.pullRequestForPath(path, branch);
         rows.push(this.featureRow(feature, label, path, space, t, () => {
@@ -1506,19 +1726,30 @@ export default class FeatureSpaces extends View {
         }));
         if (space && hasChildren && !spaceCollapsed) {
           rows.push(...this.renderNestedSpaceChildren(
-            space.id, depth + 1, [], childrenByParent, allSpaces, allPanes, allAgents, activityBySpace, now, t, ui, new Set([space.id]),
+            space.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([space.id]),
           ));
         }
       }
       if (directFeatureChildren.length) {
         rows.push(...this.renderNestedSpaceChildren(
-          feature.id, depth + 1, [], childrenByParent, allSpaces, allPanes, allAgents, activityBySpace, now, t, ui, new Set([feature.id]),
+          feature.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([feature.id]),
         ));
       }
     }
 
     const otherSpaces = allSpaces.filter((space) => !assigned.has(space.id));
     const otherSpacesById = new Map(otherSpaces.map((space) => [space.id, space]));
+    const otherSpaceIds = new Set(otherSpacesById.keys());
+    const otherNodesById = new Set([...otherSpaceIds, ...ui.spaceFolders.map((folder) => folder.id)]);
+    const otherChildrenMap = new Map();
+    for (const id of otherNodesById) {
+      const parentId = ui.spaceParents[id];
+      if (parentId && parentId !== id && otherNodesById.has(parentId)) {
+        const list = otherChildrenMap.get(parentId) ?? [];
+        list.push(id);
+        otherChildrenMap.set(parentId, list);
+      }
+    }
     const orderedOther = otherSpacesTree({
       spaces: otherSpaces,
       folders: ui.spaceFolders,
@@ -1543,17 +1774,17 @@ export default class FeatureSpaces extends View {
       if (node.kind === "folder") {
         const folder = node.folder;
         const collapsed = this.collapsedSpaces.has(folder.id);
-        const childSpaceIds = folderDescendantSpaceIds(folder.id, otherSpaces, ui.spaceFolders, ui.spaceParents);
+        const childSpaceIds = collectDescendantIds(folder.id, otherChildrenMap, otherSpaceIds);
         const childSpaces = childSpaceIds.map((id) => otherSpacesById.get(id)).filter(Boolean);
-        const attention = attentionForSpaces(childSpaceIds, allSpaces, allAgents);
+        const attention = idx.attentionFor(childSpaceIds);
         const activityAt = latestActivityForSpaces(childSpaceIds, activityBySpace);
         const folderPrs = [];
         const seenPrUrls = new Set();
         const folderPrTargets = [];
         for (const child of childSpaces) {
           if (child.machine) continue;
-          const location = place(child, allPanes) || child.folder;
-          const branch = spaceBranch(child, allPanes, this.worktreeDetails);
+          const location = idx.placeFor(child) || child.folder;
+          const branch = idx.branchFor(child);
           if (shouldCheckBranchPR(branch)) {
             folderPrTargets.push({ key: pathKey(location), path: normalizePath(location), branch });
           }
@@ -1581,10 +1812,10 @@ export default class FeatureSpaces extends View {
       }
       const space = node.space;
       const collapsed = this.collapsedSpaces.has(space.id);
-      const nestedIds = collapsed ? folderDescendantSpaceIds(space.id, otherSpaces, ui.spaceFolders, ui.spaceParents) : [];
-      const attention = attentionForSpaces([space.id, ...nestedIds], allSpaces, allAgents);
+      const nestedIds = collapsed ? collectDescendantIds(space.id, otherChildrenMap, otherSpaceIds) : [];
+      const attention = idx.attentionFor([space.id, ...nestedIds]);
       const activityAt = latestActivityForSpaces([space.id, ...nestedIds], activityBySpace);
-      rows.push(this.spaceRow(space, allPanes, t, ui, {
+      rows.push(this.spaceRow(space, idx, t, ui, {
         depth: node.depth,
         lines: node.lines,
         hasChildren: node.hasChildren,
@@ -1604,7 +1835,7 @@ export default class FeatureSpaces extends View {
     else if (!this.features.length && this.loading) rows.push(div().px(8).py(6).text_size(11).text_color(t.dim).child("Loading feature groups…"));
     else if (!this.features.length && !otherSpaces.length && !ui.spaceFolders.length) rows.push(div().px(8).py(6).text_size(11).text_color(t.dim).child("No spaces yet"));
 
-    const selectedEntries = this.selectedSpaceEntries(allSpaces, allPanes);
+    const selectedEntries = this.selectedSpaceIds.size ? this.selectedSpaceEntries(allSpaces, allPanes) : [];
     const bar = this.selectionBar(selectedEntries, ui, t);
 
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(12)
@@ -1623,15 +1854,15 @@ export default class FeatureSpaces extends View {
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always").children(rows));
   }
 
-  spaceRow(space, allPanes, t, ui, options = {}) {
+  spaceRow(space, idx, t, ui, options = {}) {
     const {
       depth = 0, lines = [], hasChildren = false, collapsed = false,
       attention = null, activityAt = null, now = Date.now(), extraIndentPx = 0, draggable = true,
     } = options;
-    const path = place(space, allPanes) || space.folder;
+    const path = idx.placeFor(space) || space.folder;
     this.visibleSpaceIds.push(space.id);
     this.spacePathById.set(space.id, path);
-    const branch = spaceBranch(space, allPanes, this.worktreeDetails);
+    const branch = idx.branchFor(space);
     const color = ui.spaceColors[space.id] ?? t.ansi6;
     const pinned = ui.pinnedSpaces.includes(space.id);
     const multiSelected = this.selectedSpaceIds.has(space.id);
