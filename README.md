@@ -4,6 +4,8 @@
 
 `herdr-pseudorca` is a personal [Herdr](https://herdr.dev) layout, mod pack, and terminal plugin inspired by Orca's worktree-and-agent workflow: cross-repository feature groups, nested dependent worktrees, PR-first spaces, in-app markdown notes, native system notifications, and auto-launched coding agents.
 
+<img width="1511" height="947" alt="image_dc7d5cf06f7e1ee0" src="https://github.com/user-attachments/assets/197d0307-6977-4448-849c-c4e9df03cb74" />
+
 ## What's included
 
 - **`layouts/herdr-pseudorca.json`** — Herdr app layout wiring `feature-spaces` in the sidebar and `feature-tabs` in the tab bar, with layout options in **Settings > Look** (including `New space starts with`: Pi / Shell / Claude / Codex, pane gaps, sidebar button, space marks, and helpers).
