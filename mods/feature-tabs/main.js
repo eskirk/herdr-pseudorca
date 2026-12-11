@@ -1,14 +1,21 @@
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
 import {
-  spaces, panes, checking, nextCommand, run, openOverlay, closeOverlay, props, theme, window, shared, setShared,
+  agents, spaces, panes, checking, nextCommand, run, openOverlay, closeOverlay, props, theme, window, shared, setShared,
   layout, settings,
 } from "herdr";
 import {
   SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar,
   rememberWidth, toggleSidebar, hideSidebar, showSidebar,
 } from "./sidebar.js";
-import { initNewTabMenu, openNewMarkdownDialog, renderNewTabMenu } from "./menu.js";
+import { initNewTabMenu, openNewMarkdownDialog, renderNewTabMenu, shortcut } from "./menu.js";
+import {
+  FEATURE_META_KEY, NAV_HISTORY_SHARED_KEY, NAV_LOCK_SHARED_KEY, PREFERENCES_KEY,
+  buildAttentionItems, createHistoryState, findBackTarget, findForwardTarget, recentHistoryItems, recordVisit,
+} from "./model.js";
+import { initAttentionPopup, initHistoryPopup, renderAttentionPopup, renderHistoryPopup } from "./popups.js";
+
+const NAV_HISTORY_STORAGE_KEY = "feature-tabs.nav-history";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 const TAB_HEIGHT = 35;
@@ -67,6 +74,14 @@ export default class FeatureTabs extends View {
       initNewTabMenu(this, cx);
       return;
     }
+    if (props()?.history) {
+      initHistoryPopup(this, cx);
+      return;
+    }
+    if (props()?.attention) {
+      initAttentionPopup(this, cx);
+      return;
+    }
     if (props()?.hidden) {
       this.menu = { ids: props().hidden, at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
       this.menu.focus.focus();
@@ -78,14 +93,174 @@ export default class FeatureTabs extends View {
     this.shown = [];
     this.widths = new Map();
     this.edges = { left: [], right: [] };
+    this.navLock = null;
+    this.historyDirty = false;
+    this.historyPersistTimer = null;
+    this.history = this.loadHistory();
 
     if (checking()) return;
+    setShared(NAV_HISTORY_SHARED_KEY, this.history);
+    // wake periodically only when scheduled reminders exist so due counts update on time
+    cx.timer.every(15_000, (cx) => {
+      if (!window()?.visible) return;
+      const prefs = shared(PREFERENCES_KEY);
+      const hasReminders = [prefs?.featureFollowUps, prefs?.spaceFollowUps].some(
+        (map) => map && Object.values(map).some((entry) => Number(entry?.remindAt) > 0),
+      );
+      if (hasReminders) cx.notify();
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
         if (command === "new-markdown") openNewMarkdownDialog();
+        else if (command === "go-back") this.stepHistory(-1, cx);
+        else if (command === "go-forward") this.stepHistory(1, cx);
+        else if (command === "open-history") this.openHistoryOverlay("dialog");
+        else if (command === "open-attention") this.openAttentionOverlay("dialog");
         cx.notify();
       }
+    });
+  }
+
+  close() {
+    this.historyPersistTimer?.cancel();
+    this.historyPersistTimer = null;
+    if (this.historyDirty && !checking()) {
+      this.historyDirty = false;
+      try { localStorage.setItem(NAV_HISTORY_STORAGE_KEY, JSON.stringify(this.history)); } catch {}
+    }
+  }
+
+  loadHistory() {
+    const fromShared = shared(NAV_HISTORY_SHARED_KEY);
+    if (fromShared && Array.isArray(fromShared.entries) && fromShared.entries.length) {
+      return createHistoryState(fromShared);
+    }
+    try {
+      const parsed = JSON.parse(localStorage.getItem(NAV_HISTORY_STORAGE_KEY) ?? "null");
+      return createHistoryState(parsed);
+    } catch {
+      return createHistoryState(null);
+    }
+  }
+
+  scheduleHistoryPersist(cx) {
+    if (checking()) return;
+    this.historyDirty = true;
+    if (this.historyPersistTimer) return;
+    this.historyPersistTimer = cx.timer.after(400, () => {
+      this.historyPersistTimer = null;
+      if (!this.historyDirty) return;
+      this.historyDirty = false;
+      try { localStorage.setItem(NAV_HISTORY_STORAGE_KEY, JSON.stringify(this.history)); } catch {}
+    });
+  }
+
+  // tracks active space/tab changes while ignoring intermediate frames during programmatic jumps
+  syncHistory(space, activeTab, allPanes, cx) {
+    if (!space) return;
+    const sharedLock = shared(NAV_LOCK_SHARED_KEY);
+    if (sharedLock && typeof sharedLock === "object") {
+      this.navLock = sharedLock;
+      const synced = shared(NAV_HISTORY_SHARED_KEY);
+      if (synced && Array.isArray(synced.entries)) {
+        this.history = createHistoryState(synced);
+        this.scheduleHistoryPersist(cx);
+      }
+      if (!checking()) setShared(NAV_LOCK_SHARED_KEY, null);
+    }
+
+    const tabId = activeTab?.id ?? null;
+    if (this.navLock) {
+      if (Date.now() > Number(this.navLock.until ?? 0)) {
+        this.navLock = null;
+      } else if (space.id === this.navLock.spaceId) {
+        if (!this.navLock.tabId || tabId === this.navLock.tabId) {
+          this.navLock = null;
+        }
+        return;
+      } else {
+        return;
+      }
+    }
+
+    const lead = activeTab
+      ? (allPanes.find((p) => p.tab === activeTab.id && p.program?.agent) ?? allPanes.find((p) => p.tab === activeTab.id))
+      : null;
+    const tabName = activeTab ? label(activeTab, lead) : "";
+    const recorded = recordVisit(this.history, {
+      spaceId: space.id,
+      tabId,
+      spaceName: space.name,
+      tabName,
+      at: Date.now(),
+    });
+    if (recorded.changed) {
+      this.history = recorded.state;
+      if (!checking()) setShared(NAV_HISTORY_SHARED_KEY, this.history);
+      this.scheduleHistoryPersist(cx);
+    }
+  }
+
+  stepHistory(direction, cx) {
+    const allSpaces = spaces();
+    const target = direction < 0
+      ? findBackTarget(this.history, allSpaces)
+      : findForwardTarget(this.history, allSpaces);
+    if (!target) return;
+
+    this.history = { entries: this.history.entries, cursor: target.index };
+    this.navLock = { spaceId: target.spaceId, tabId: target.tabId, until: Date.now() + 900 };
+    if (!checking()) setShared(NAV_HISTORY_SHARED_KEY, this.history);
+    this.scheduleHistoryPersist(cx);
+
+    const activeSpace = allSpaces.find((item) => item.active) ?? null;
+    const switchingSpace = !activeSpace || activeSpace.id !== target.spaceId;
+    const targetActiveTab = target.space?.tabs?.find((item) => item.active) ?? null;
+    if (switchingSpace) {
+      run("space.select", { id: target.spaceId });
+      if (target.tabId && targetActiveTab?.id !== target.tabId) {
+        cx.timer.after(30, () => run("tab.select", { id: target.tabId }));
+      }
+    } else if (target.tabId && targetActiveTab?.id !== target.tabId) {
+      run("tab.select", { id: target.tabId });
+    }
+  }
+
+  openHistoryOverlay(kind = "popup") {
+    const recent = recentHistoryItems(this.history, spaces(), { limit: 25 });
+    const height = recent.length ? Math.min(370, 48 + recent.length * 44) : 110;
+    openOverlay({
+      mod: "feature-tabs",
+      kind,
+      width: 330,
+      height,
+      props: { history: true },
+    });
+  }
+
+  openAttentionOverlay(kind = "popup") {
+    const prefs = shared(PREFERENCES_KEY) ?? {};
+    const features = Array.isArray(shared(FEATURE_META_KEY)) ? shared(FEATURE_META_KEY) : [];
+    const inbox = buildAttentionItems({
+      spaces: spaces(),
+      panes: panes(),
+      agents: agents(),
+      preferences: prefs,
+      features,
+      now: Date.now(),
+    });
+    const footer = inbox.upcoming.count > 0 ? 28 : 0;
+    const rowCount = inbox.items.length + inbox.groups.length;
+    const height = inbox.items.length
+      ? Math.min(430, 52 + inbox.groups.length * 26 + inbox.items.length * 46 + footer)
+      : 136 + footer;
+    openOverlay({
+      mod: "feature-tabs",
+      kind,
+      width: 380,
+      height: Math.max(rowCount ? 140 : 136, height),
+      props: { attention: true },
     });
   }
 
@@ -235,13 +410,36 @@ export default class FeatureTabs extends View {
 
   render(cx) {
     const t = theme();
+    const allPanes = panes();
+    const labelForTab = (tab) => {
+      const lead = allPanes.find((p) => p.tab === tab.id && p.program?.agent) ?? allPanes.find((p) => p.tab === tab.id);
+      return label(tab, lead);
+    };
     if (this.newMenu) return renderNewTabMenu(this, t);
+    if (this.historyPopup) return renderHistoryPopup(this, t, labelForTab);
+    if (this.attentionPopup) return renderAttentionPopup(this, t);
     if (this.menu) return this.renderMenu(t);
-    const space = spaces().find((p) => p.active);
+    const allSpaces = spaces();
+    const space = allSpaces.find((p) => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex((tab) => tab.active);
-    const selected = shown[active]?.id;
-    const allPanes = panes();
+    const activeTab = shown[active] ?? null;
+    const selected = activeTab?.id;
+    this.syncHistory(space, activeTab, allPanes, cx);
+
+    const backTarget = findBackTarget(this.history, allSpaces, { spaceId: space?.id, tabId: selected });
+    const forwardTarget = findForwardTarget(this.history, allSpaces, { spaceId: space?.id, tabId: selected });
+    const prefs = shared(PREFERENCES_KEY) ?? {};
+    const features = Array.isArray(shared(FEATURE_META_KEY)) ? shared(FEATURE_META_KEY) : [];
+    const inbox = buildAttentionItems({
+      spaces: allSpaces,
+      panes: allPanes,
+      agents: agents(),
+      preferences: prefs,
+      features,
+      now: Date.now(),
+    });
+
     const root = layout();
     const sidebar = findNode(root, SIDEBAR.id);
     const w = window();
@@ -268,7 +466,9 @@ export default class FeatureTabs extends View {
     const left = Math.max(compact ? 4 : 11, lightsPadding);
     const right = compact ? 4 : 12;
     const captionWidth = w?.buttons && compact ? 3 * 20 + 2 * 4 : captions;
-    const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
+    const navWidth = compact ? 0 : 80;
+    const attentionWidth = inbox.counts.total > 0 ? 50 : 32;
+    const tabRoom = rowWidth - left - right - restore - navWidth - attentionWidth - captionWidth - 28;
     const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0);
     const iconWidths = enabled.filter((panel) => panel === "files" || panel === "changes").length * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
@@ -364,6 +564,51 @@ export default class FeatureTabs extends View {
     };
     const windowIcon = (name) => svg(`mods/tabs/win-${name}.svg`).size(windows && !compact ? 16 : 14);
     const captionSize = compact ? 20 : (windows ? 28 : 22);
+    const backShortcut = shortcut("feature-tabs.go-back");
+    const forwardShortcut = shortcut("feature-tabs.go-forward");
+    const historyShortcut = shortcut("feature-tabs.open-history");
+    const attentionShortcut = shortcut("feature-tabs.open-attention");
+    const describeTarget = (target) => {
+      if (!target) return "";
+      const tabTitle = target.tab ? labelForTab(target.tab) : "";
+      return tabTitle ? `${target.space.name} · ${tabTitle}` : target.space.name;
+    };
+    const backTip = backTarget
+      ? `Back to ${describeTarget(backTarget)}${backShortcut ? ` (${backShortcut})` : ""}`
+      : `No previous location${backShortcut ? ` (${backShortcut})` : ""}`;
+    const forwardTip = forwardTarget
+      ? `Forward to ${describeTarget(forwardTarget)}${forwardShortcut ? ` (${forwardShortcut})` : ""}`
+      : `No forward location${forwardShortcut ? ` (${forwardShortcut})` : ""}`;
+    const historyTip = `Recent spaces & tabs${historyShortcut ? ` (${historyShortcut})` : ""}`;
+    const navButton = (id, iconPath, enabledState, tip, action) => div().id(id).size(24).flex_none().flex().items_center().justify_center()
+      .rounded(6).text_color(enabledState ? t.muted : t.dim)
+      .when(!enabledState, (el) => el.opacity(0.38))
+      .when(enabledState, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .accessibility_label(tip).tooltip(tip)
+      .on_mouse_down("left", stop)
+      .when(enabledState, (el) => el.on_click((_e, cx) => { cx.stop_propagation(); action(cx); }))
+      .child(svg(iconPath).size(13));
+
+    const attentionParts = [];
+    if (inbox.counts.dueReminders) attentionParts.push(`${inbox.counts.dueReminders} due reminder${inbox.counts.dueReminders === 1 ? "" : "s"}`);
+    if (inbox.counts.blockedAgents) attentionParts.push(`${inbox.counts.blockedAgents} waiting agent${inbox.counts.blockedAgents === 1 ? "" : "s"}`);
+    if (inbox.counts.needsInput) attentionParts.push(`${inbox.counts.needsInput} marked needs input`);
+    if (inbox.counts.doneAgents) attentionParts.push(`${inbox.counts.doneAgents} finished agent${inbox.counts.doneAgents === 1 ? "" : "s"}`);
+    const attentionTip = inbox.counts.total > 0
+      ? `${inbox.counts.total} need attention · ${attentionParts.join(", ")}${attentionShortcut ? ` (${attentionShortcut})` : ""}`
+      : `All caught up · no items need attention${attentionShortcut ? ` (${attentionShortcut})` : ""}`;
+    const attentionAccent = inbox.counts.urgent > 0 ? t.blocked : (t.done ?? t.ansi2);
+    const attentionButton = h_flex().id("attention-inbox").h(26).flex_none().items_center().justify_center().rounded(7).mr(4)
+      .px(inbox.counts.total > 0 ? 7 : 0).gap(5).cursor_pointer()
+      .when(inbox.counts.total === 0, (el) => el.w(26))
+      .when(inbox.counts.total > 0, (el) => el.bg(`${attentionAccent}22`).text_color(attentionAccent).hover((s) => s.bg(`${attentionAccent}36`)))
+      .when(inbox.counts.total === 0, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .accessibility_label(attentionTip).tooltip(attentionTip)
+      .on_mouse_down("left", stop)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.openAttentionOverlay("popup"); })
+      .child(svg("mods/feature-tabs/bell.svg").size(13).flex_none())
+      .when(inbox.counts.total > 0, (el) => el.child(div().text_size(11).font_semibold().child(String(inbox.counts.total))));
+
     return h_flex().id("sheet-tab-row").relative().size_full().min_w(0).pl(left).pr(right)
       .on_size_change(({ width }, cx) => {
         if (width === this.rowWidth) return;
@@ -378,6 +623,14 @@ export default class FeatureTabs extends View {
           .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).focus((s) => s.bg(t.selected))
           .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
+      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().child(attentionButton))
+      .when(!compact, (el) => el.child(
+        h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center().gap(1).mr(4)
+          .child(div().w(1).h(14).mx(3).bg(t.border).flex_none())
+          .child(navButton("nav-back", "mods/workspace-chrome/chevron-left.svg", Boolean(backTarget), backTip, (cx) => { this.stepHistory(-1, cx); cx.notify(); }))
+          .child(navButton("nav-forward", "mods/workspace-chrome/chevron-right.svg", Boolean(forwardTarget), forwardTip, (cx) => { this.stepHistory(1, cx); cx.notify(); }))
+          .child(navButton("nav-history", "mods/feature-tabs/history.svg", true, historyTip, () => this.openHistoryOverlay("popup"))),
+      ))
       .when(hiddenLeft.length > 0, (el) => el.child(more("left", hiddenLeft)))
       .child(div().relative().flex_initial().min_w(0).h_full()
         .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)

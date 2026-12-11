@@ -2,6 +2,10 @@
   "place": "none",
   "title": "Feature tabs",
   "palette": [
-    { "title": "New markdown file…", "command": "feature-tabs.new-markdown" }
+    { "title": "New markdown file…", "command": "feature-tabs.new-markdown" },
+    { "title": "Navigate back to previous space/tab", "command": "feature-tabs.go-back" },
+    { "title": "Navigate forward to next space/tab", "command": "feature-tabs.go-forward" },
+    { "title": "Open space & tab history…", "command": "feature-tabs.open-history" },
+    { "title": "Open attention inbox…", "command": "feature-tabs.open-attention" }
   ]
 }

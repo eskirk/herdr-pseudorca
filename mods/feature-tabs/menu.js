@@ -12,7 +12,7 @@ const NEW_SPACE_AGENT_ARGV = {
   codex: ["codex"],
 };
 
-function newSpaceAgentArgs() {
+export function newSpaceAgentArgs() {
   const raw = typeof layoutOptions()?.new_space_agent === "string"
     ? layoutOptions().new_space_agent.trim().toLowerCase()
     : "pi";
@@ -66,7 +66,7 @@ function formatShortcut(rawKeys, mac) {
   }).join(", ");
 }
 
-function shortcut(actions) {
+export function shortcut(actions) {
   const list = Array.isArray(actions) ? actions : [actions];
   const layoutSection = `layout:${shared("layout") ?? ""}`;
   const all = keys();
