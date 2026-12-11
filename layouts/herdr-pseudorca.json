@@ -34,6 +34,24 @@
         }
       ]
     },
+    "space_agent_summary": {
+      "kind": "switch",
+      "label": "Agent summaries under spaces",
+      "description": "Show a one-line summary of what the agent is doing beneath spaces that have an agent.",
+      "default": true
+    },
+    "space_agent_indicator": {
+      "kind": "switch",
+      "label": "Agent status dot on spaces",
+      "description": "Show a compact status dot on spaces with a running or idle agent.",
+      "default": true
+    },
+    "collapse_only_rollups": {
+      "kind": "switch",
+      "label": "Roll up group badges only when collapsed",
+      "description": "Hide duplicated child PR, Input, and agent badges on expanded group headers.",
+      "default": true
+    },
     "pane_gaps": {
       "kind": "choice",
       "label": "Pane gaps",
@@ -274,15 +292,12 @@
               "id": "agents",
               "type": "block",
               "content": {
-                "mod": "sheet-side",
-                "props": {
-                  "part": "agents"
-                }
+                "mod": "feature-agents"
               },
               "size": {
                 "weight": 1
               },
-              "min": 90
+              "min": 38
             }
           ],
           "divider": {

@@ -2,10 +2,11 @@ import { div, svg } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { checking, closeOverlay, exec, notify, openOverlay, props, run, spaces, theme } from "herdr";
 import {
-  FEATURE_COLORS, basename, checkWorktreeClean, createSpaceFolder, deleteSpaceFolder, inspectWorktree,
-  moveSpacesToParent, pathKey, preferences, removeWorktree, renameFeature, renameSpaceFolder,
-  reparentOnDelete, resolveGitHubIssue, savePreferences, setSpaceColors, setSpacesPinned,
-  signalClearSelection, statePathFrom, updateRegistry,
+  FEATURE_COLORS, basename, checkWorktreeClean, clearFollowUp, createSpaceFolder, deleteSpaceFolder,
+  formatReminderBadge, formatReminderDetail, inspectWorktree, moveSpacesToParent, parseReminderDuration, pathKey,
+  preferences, removeWorktree, renameFeature, renameSpaceFolder, reparentOnDelete, resolveGitHubIssue,
+  resolvePullRequestFallbackRefs, savePreferences,
+  setNeedsInput, setReminder, setSpaceColors, setSpacesPinned, signalClearSelection, statePathFrom, updateRegistry,
 } from "./lib.js";
 
 function button(id, label, t, action, primary = false, danger = false) {
@@ -167,7 +168,16 @@ function openPRPicker(view, feature) {
 
 async function openPR(path, label) {
   try {
-    const result = await exec("gh", ["pr", "view", "--web"], { cwd: path });
+    let result = await exec("gh", ["pr", "view", "--web"], { cwd: path });
+    if (result.code !== 0 && /no pull requests? found/i.test(String(result.stderr ?? ""))) {
+      for (const ref of await resolvePullRequestFallbackRefs(path)) {
+        const attempt = await exec("gh", ["pr", "view", ref, "--web"], { cwd: path });
+        if (attempt.code === 0) {
+          result = attempt;
+          break;
+        }
+      }
+    }
     if (result.code !== 0) {
       notify({ title: "Could not open PR", body: result.stderr?.trim() || `no pull request found for ${label}`, level: "warning" });
       return;
@@ -203,13 +213,16 @@ async function deleteSpace(view, cx, deleteWorktree) {
     } else run("space.close", { id: space.id });
     const current = preferences();
     const spaceColors = { ...current.spaceColors };
+    const spaceFollowUps = { ...current.spaceFollowUps };
     delete spaceColors[space.id];
+    delete spaceFollowUps[space.id];
     savePreferences({
       ...current,
       pinnedSpaces: current.pinnedSpaces.filter((id) => id !== space.id),
       spaceParents: reparentOnDelete(current.spaceParents, space.id),
       spaceOrder: current.spaceOrder.filter((id) => id !== space.id),
       spaceColors,
+      spaceFollowUps,
     });
     close(view);
     run("feature-spaces.refresh");
@@ -234,6 +247,10 @@ function openDeleteConfirmation(view, feature) {
 
 function openIssueForm(view, feature) {
   openDialog(view, "feature-issue", { feature }, 460, 230);
+}
+
+function openReminderForm(view, targetType, target) {
+  openDialog(view, "reminder", { targetType, target }, 460, 410);
 }
 
 function openDeleteSpace(view, space, worktreePath) {
@@ -311,9 +328,11 @@ async function deleteSpacesBulk(view, cx, deleteWorktrees) {
     const current = preferences();
     const idSet = new Set(ids);
     const spaceColors = { ...current.spaceColors };
+    const spaceFollowUps = { ...current.spaceFollowUps };
     let spaceParents = { ...current.spaceParents };
     for (const id of ids) {
       delete spaceColors[id];
+      delete spaceFollowUps[id];
       spaceParents = reparentOnDelete(spaceParents, id);
     }
     savePreferences({
@@ -322,6 +341,7 @@ async function deleteSpacesBulk(view, cx, deleteWorktrees) {
       spaceParents,
       spaceOrder: current.spaceOrder.filter((id) => !idSet.has(id)),
       spaceColors,
+      spaceFollowUps,
     });
     signalClearSelection();
     close(view);
@@ -425,6 +445,20 @@ export function initMenu(view, cx) {
     view.input.on("change", (_event, cx) => { view.error = ""; cx.notify(); });
     view.input.on("submit", (_event, cx) => cx.spawn(async (cx) => saveIssueLink(view, cx)));
     cx.timer.after(80, () => view.input.focus());
+  } else if (view.mode === "reminder") {
+    const targetType = view.options.targetType === "feature" ? "feature" : "space";
+    const target = view.options.target;
+    const prefs = preferences();
+    const existing = (targetType === "feature" ? prefs.featureFollowUps : prefs.spaceFollowUps)[target?.id] ?? null;
+    view.durationInput = InputState.new({ value: "2", placeholder: "Hours or duration (e.g. 2, 1.5h, 45m, tomorrow)" });
+    view.noteInput = InputState.new({ value: existing?.note ?? "", placeholder: "Optional note (e.g. check CI, review PR)" });
+    view.handle = cx.focus_handle();
+    view.handle.focus();
+    view.durationInput.on("change", (_event, cx) => { view.error = ""; cx.notify(); });
+    view.durationInput.on("submit", (_event, cx) => submitReminder(view, cx));
+    view.noteInput.on("change", (_event, cx) => { view.error = ""; cx.notify(); });
+    view.noteInput.on("submit", (_event, cx) => submitReminder(view, cx));
+    cx.timer.after(80, () => view.durationInput.focus());
   } else if (view.mode === "delete-feature") {
     view.removalCheck = { checking: true };
     cx.spawn(async (cx) => {
@@ -570,6 +604,7 @@ async function deleteFeature(view, cx, deleteMembers) {
     const current = preferences();
     const featureColors = { ...current.featureColors };
     const featureIssues = { ...current.featureIssues };
+    const featureFollowUps = { ...current.featureFollowUps };
     const featureParents = reparentOnDelete(
       { ...current.featureParents, ...(feature.parentId && !current.featureParents[feature.id] ? { [feature.id]: feature.parentId } : {}) },
       feature.id,
@@ -577,6 +612,7 @@ async function deleteFeature(view, cx, deleteMembers) {
     const spaceParents = reparentOnDelete(current.spaceParents, feature.id);
     delete featureColors[feature.id];
     delete featureIssues[feature.id];
+    delete featureFollowUps[feature.id];
     savePreferences({
       ...current,
       pinnedFeatures: current.pinnedFeatures.filter((id) => id !== feature.id),
@@ -584,6 +620,7 @@ async function deleteFeature(view, cx, deleteMembers) {
       spaceParents,
       featureIssues,
       featureColors,
+      featureFollowUps,
     });
     close(view);
     run("feature-spaces.refresh");
@@ -604,22 +641,58 @@ async function deleteFeature(view, cx, deleteMembers) {
   }
 }
 
+function reminderMenuLabel(followUp, now = Date.now()) {
+  if (!followUp?.remindAt) return "Remind me…";
+  const badge = formatReminderBadge(followUp.remindAt, now);
+  return badge === "Due" ? "Reminder due…" : `Reminder (${badge})…`;
+}
+
+function submitReminder(view, cx, overrideInput = null) {
+  const targetType = view.options.targetType === "feature" ? "feature" : "space";
+  const target = view.options.target;
+  if (!target?.id) { close(view); return; }
+  const now = Date.now();
+  const rawDuration = overrideInput !== null ? overrideInput : view.durationInput.value();
+  const parsed = parseReminderDuration(rawDuration, now);
+  if (!parsed) {
+    view.error = "Enter hours or a duration like 2, 1.5h, 45m, 1d, or tomorrow.";
+    cx.notify();
+    return;
+  }
+  const note = view.noteInput.value().trim();
+  setReminder(targetType, target.id, { remindAt: parsed.remindAt, note });
+  close(view);
+  notify({
+    title: `Reminder set · ${target.name}`,
+    body: `${formatReminderDetail(parsed.remindAt, now)}${note ? ` — ${note}` : ""}`,
+    level: "success",
+    timeout: 3000,
+  });
+}
+
 function renderFeatureMenu(view, t) {
   const feature = view.options.feature;
   const prefs = preferences();
   const pinned = prefs.pinnedFeatures.includes(feature.id);
   const issue = prefs.featureIssues[feature.id];
+  const followUp = prefs.featureFollowUps[feature.id] ?? null;
+  const needsInput = Boolean(followUp?.needsInput);
   const pullUrls = [...new Set((view.options.pullUrls ?? []).filter(Boolean))];
   const firstWorktree = feature.worktrees?.[0] ?? null;
   return v_flex().id("feature-context-menu").size_full().p(6).gap(2).bg(t.popover).text_color(t.foreground)
     .child(div().px(9).py(5).text_size(10).text_color(t.dim).child(feature.name))
     .child(menuItem("feature-rename", "Rename…", t, () => openRename(view, "feature", feature), "square-pen"))
     .child(menuItem("feature-pin", pinned ? "Unpin from top" : "Pin to top", t, () => { togglePinned("feature", feature.id); close(view); }, pinned ? "pin-off" : "pin"))
+    .child(menuItem("feature-needs-input", needsInput ? "Clear needs input" : "Mark as needs input", t, () => {
+      setNeedsInput("feature", feature.id, !needsInput);
+      close(view);
+    }, "mods/feature-spaces/bell.svg"))
+    .child(menuItem("feature-remind", reminderMenuLabel(followUp), t, () => openReminderForm(view, "feature", feature), "clock"))
     .child(menuItem("feature-nest-space", "New nested space…", t, () => openNestedSpaceForm(view, {
       parentSpaceId: feature.id,
       parentWorktreePath: firstWorktree,
-    }), "branch"))
-    .child(menuItem("feature-nest", "Create nested feature…", t, () => openFeatureForm(view, feature), "layers"))
+    }), "layers"))
+    .child(menuItem("feature-nest", "Create nested feature…", t, () => openFeatureForm(view, feature), "branch"))
     .child(menuItem("feature-pr", "Go to PR…", t, () => openPRPicker(view, feature), "git-compare"))
     .when(pullUrls.length > 0, (el) => el.child(menuItem(
       "feature-pr-copy",
@@ -648,6 +721,8 @@ function renderSpaceMenu(view, t) {
   const space = view.options.space;
   const prefs = preferences();
   const pinned = prefs.pinnedSpaces.includes(space.id);
+  const followUp = prefs.spaceFollowUps[space.id] ?? null;
+  const needsInput = Boolean(followUp?.needsInput);
   const path = view.options.worktreePath ?? space.folder;
   const pullUrl = view.options.pullUrl ?? null;
   const pullNumber = view.options.pullNumber ?? null;
@@ -656,16 +731,21 @@ function renderSpaceMenu(view, t) {
     .child(div().px(9).py(5).text_size(10).text_color(t.dim).child(space.name))
     .child(menuItem("space-rename", "Rename…", t, () => openRename(view, "space", space), "square-pen"))
     .child(menuItem("space-pin", pinned ? "Unpin from top" : "Pin to top", t, () => { togglePinned("space", space.id); close(view); }, pinned ? "pin-off" : "pin"))
+    .child(menuItem("space-needs-input", needsInput ? "Clear needs input" : "Mark as needs input", t, () => {
+      setNeedsInput("space", space.id, !needsInput);
+      close(view);
+    }, "mods/feature-spaces/bell.svg"))
+    .child(menuItem("space-remind", reminderMenuLabel(followUp), t, () => openReminderForm(view, "space", space), "clock"))
     .child(menuItem("space-nest-new", "New nested space…", t, () => openNestedSpaceForm(view, {
       parentSpaceId: space.id,
       parentWorktreePath: path,
-    }), "branch"))
+    }), "layers"))
     .when(Boolean(ownerFeature), (el) => el.child(menuItem(
       "space-nest-feature",
       "Create nested feature…",
       t,
       () => openFeatureForm(view, ownerFeature, { preferredBasePath: path, contextPath: path }),
-      "layers",
+      "branch",
     )))
     .child(menuItem("space-create-folder", "New folder…", t, () => openCreateFolder(view, { sourceSpace: space }), "folder"))
     .child(menuItem("space-nest-move", "Move to folder…", t, () => openSpaceReparentPicker(view, space), "layers"))
@@ -696,6 +776,7 @@ function renderBulkSpaceMenu(view, t) {
   const noun = ids.length === 1 ? "space" : "spaces";
   const prefs = preferences();
   const allPinned = ids.length > 0 && ids.every((id) => prefs.pinnedSpaces.includes(id));
+  const allNeedsInput = ids.length > 0 && ids.every((id) => Boolean(prefs.spaceFollowUps[id]?.needsInput));
   const anyNested = ids.some((id) => Boolean(prefs.spaceParents[id]));
   const pullUrls = [...new Set((view.options.pullUrls ?? []).filter(Boolean))];
   return v_flex().id("bulk-space-context-menu").size_full().p(6).gap(2).bg(t.popover).text_color(t.foreground)
@@ -712,6 +793,10 @@ function renderBulkSpaceMenu(view, t) {
       setSpacesPinned(ids, !allPinned);
       close(view);
     }, allPinned ? "pin-off" : "pin"))
+    .child(menuItem("bulk-needs-input", allNeedsInput ? "Clear needs input" : "Mark all as needs input", t, () => {
+      setNeedsInput("space", ids, !allNeedsInput);
+      close(view);
+    }, "mods/feature-spaces/bell.svg"))
     .child(menuItem("bulk-color", "Assign color…", t, () => openColorPicker(view, "space", ids), "square"))
     .when(pullUrls.length > 0, (el) => el.child(menuItem("bulk-prs", `Open ${pullUrls.length} PR${pullUrls.length === 1 ? "" : "s"}…`, t, (cx) => {
       for (const url of pullUrls) cx.open_url(url);
@@ -923,6 +1008,68 @@ function renderPRPicker(view, t) {
     .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar().mode("always").children(rows));
 }
 
+function renderReminder(view, t) {
+  const targetType = view.options.targetType === "feature" ? "feature" : "space";
+  const target = view.options.target;
+  const prefs = preferences();
+  const existing = (targetType === "feature" ? prefs.featureFollowUps : prefs.spaceFollowUps)[target?.id] ?? null;
+  const now = Date.now();
+  const parsedPreview = view.durationInput ? parseReminderDuration(view.durationInput.value(), now) : null;
+  const isDue = Boolean(existing?.remindAt && existing.remindAt <= now);
+  const presets = [
+    { id: "30m", label: "30m", value: "30m" },
+    { id: "1h", label: "1h", value: "1h" },
+    { id: "2h", label: "2h", value: "2h" },
+    { id: "4h", label: "4h", value: "4h" },
+    { id: "tomorrow", label: "Tomorrow 9am", value: "tomorrow" },
+  ];
+  return v_flex().id("reminder-dialog").track_focus(view.handle)
+    .on_key_down((event, cx) => {
+      if (event.key === "escape") { cx.stop_propagation(); close(view); }
+    })
+    .size_full().p(18).gap(10).bg(t.popover).text_color(t.foreground)
+    .child(div().truncate().text_size(15.5).font_semibold().child(`Remind me · ${target?.name ?? ""}`))
+    .when(Boolean(existing?.remindAt), (el) => el.child(
+      h_flex().px(10).py(6).gap(6).items_center().rounded(7)
+        .bg(isDue ? `${t.blocked}22` : t.raised)
+        .text_size(11.5).text_color(isDue ? t.blocked : t.muted)
+        .child(svg("mods/workspace-chrome/clock.svg").size(12).flex_none().text_color(isDue ? t.blocked : t.accent))
+        .child(div().flex_1().min_w(0).truncate().child(
+          `${isDue ? "Reminder due" : "Currently scheduled"}: ${formatReminderDetail(existing.remindAt, now)}`,
+        )),
+    ))
+    .child(v_flex().gap(5)
+      .child(div().text_size(11).text_color(t.dim).child("Quick pick"))
+      .child(h_flex().gap(6).flex_wrap().children(presets.map((preset) =>
+        h_flex().id(`remind-preset-${preset.id}`).h(28).px(10).items_center().justify_center().rounded(7)
+          .border_1().border_color(t.input).bg(t.raised).text_size(11.5).text_color(t.foreground)
+          .cursor_pointer().hover((style) => style.bg(t.hover).border_color(t.accent))
+          .on_click((_event, cx) => submitReminder(view, cx, preset.value))
+          .child(preset.label),
+      ))))
+    .child(v_flex().gap(4)
+      .child(div().text_size(11).text_color(t.dim).child("Or in how many hours / duration"))
+      .child(Input.new(view.durationInput).h(34).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12))
+      .child(div().text_size(10.5).text_color(parsedPreview ? t.accent : t.dim).child(
+        parsedPreview
+          ? `Reminds ${formatReminderDetail(parsedPreview.remindAt, now)}`
+          : "Bare numbers are hours (e.g. 2, 1.5, 45m, 1d, tomorrow)",
+      )))
+    .child(v_flex().gap(4)
+      .child(div().text_size(11).text_color(t.dim).child("Note (optional)"))
+      .child(Input.new(view.noteInput).h(34).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12)))
+    .when(Boolean(view.error), (el) => el.child(div().text_size(11).text_color(t.blocked).child(view.error)))
+    .child(h_flex().pt(2).gap(8).items_center()
+      .when(Boolean(existing?.remindAt), (el) => el.child(button("remind-clear", "Clear reminder", t, () => {
+        clearFollowUp(targetType, target.id, { clearReminder: true });
+        close(view);
+        notify({ title: "Reminder cleared", body: target.name, level: "info", timeout: 2000 });
+      }, false, true)))
+      .child(div().flex_1())
+      .child(button("remind-cancel", "Cancel", t, () => close(view)))
+      .child(button("remind-save", "Set reminder", t, (_event, cx) => submitReminder(view, cx), true)));
+}
+
 export function renderMenu(view) {
   const t = theme();
   if (view.mode === "feature-menu") return renderFeatureMenu(view, t);
@@ -933,6 +1080,7 @@ export function renderMenu(view) {
   if (view.mode === "color-picker") return renderColorPicker(view, t);
   if (view.mode === "rename-feature" || view.mode === "rename-space" || view.mode === "rename-folder") return renderRename(view, t);
   if (view.mode === "feature-issue") return renderIssueForm(view, t);
+  if (view.mode === "reminder") return renderReminder(view, t);
   if (view.mode === "delete-feature") return renderDeleteFeature(view, t);
   if (view.mode === "delete-space") return renderDeleteSpace(view, t);
   if (view.mode === "delete-spaces") return renderDeleteSpaces(view, t);

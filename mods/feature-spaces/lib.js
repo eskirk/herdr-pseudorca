@@ -3,24 +3,28 @@ import {
 } from "herdr";
 import {
   aggregatePullRequestStatus, applyDragDrop, applyFeatureReorder, attentionForSpaces, basename,
-  candidateSiblingRepoPaths, computeFeatureBasePlan, computeHerdrMoveIndex, computeHerdrMovePlan, computeSpaceSelection,
-  createFolderId, descendantIds, encodePiSessionDirName, featureTree, findWorktreeMatch, folderDescendantSpaceIds,
-  forkFocusedPiSession, formatActivityAge, isPiTerminal, joinPath, latestActivityForSpaces, matchPendingSpaceParent,
-  matchRemoteForRepo, matchRepositoryForPullRequest, newSpaceAgentArgs, normalizePath, otherSpacesTree,
-  parseGitRemoteRepo, parseGitRemotes, parsePiArgvFlags, parsePullRequestDetails, parsePullRequestReference, pathKey,
-  primaryWorktreeIndex, pullRequestUpstreamConfig, reparentOnDelete, resolveParentLabel, shouldCheckBranchPR, slug,
-  spaceTree, trackActivity, wouldIntroduceCycle,
+  candidateSiblingRepoPaths, cleanAgentSummaryText, collectDueReminders, computeFeatureBasePlan, computeHerdrMoveIndex,
+  computeHerdrMovePlan, computeSpaceSelection, createFolderId, descendantIds, encodePiSessionDirName,
+  fallbackPullRequestRefs, featureSpaceLayoutFlags, featureTree, findWorktreeMatch, folderDescendantSpaceIds, forkFocusedPiSession,
+  formatActivityAge, formatReminderBadge, formatReminderDetail, isPiTerminal, joinPath, latestActivityForSpaces,
+  matchPendingSpaceParent, matchRemoteForRepo, matchRepositoryForPullRequest, newSpaceAgentArgs, normalizeFollowUpEntry,
+  normalizeFollowUpMap, normalizePath, otherSpacesTree, parseGitRemoteRepo, parseGitRemotes, parsePiArgvFlags,
+  parsePullRequestDetails, parsePullRequestReference, parseReminderDuration, pathKey, primaryWorktreeIndex,
+  pullRequestUpstreamConfig, reparentOnDelete, resolveParentLabel, shouldCheckBranchPR, slug, spaceTree,
+  summarizeFollowUps, summarizeSpaceAgents, trackActivity, wouldIntroduceCycle,
 } from "./model.js";
 
 export {
   aggregatePullRequestStatus, applyDragDrop, applyFeatureReorder, attentionForSpaces, basename,
-  candidateSiblingRepoPaths, computeFeatureBasePlan, computeHerdrMoveIndex, computeHerdrMovePlan, computeSpaceSelection,
-  createFolderId, descendantIds, encodePiSessionDirName, featureTree, findWorktreeMatch, folderDescendantSpaceIds,
-  forkFocusedPiSession, formatActivityAge, isPiTerminal, joinPath, latestActivityForSpaces, matchPendingSpaceParent,
-  matchRemoteForRepo, matchRepositoryForPullRequest, newSpaceAgentArgs, normalizePath, otherSpacesTree,
-  parseGitRemoteRepo, parseGitRemotes, parsePiArgvFlags, parsePullRequestDetails, parsePullRequestReference, pathKey,
-  primaryWorktreeIndex, pullRequestUpstreamConfig, reparentOnDelete, resolveParentLabel, shouldCheckBranchPR, slug,
-  spaceTree, trackActivity, wouldIntroduceCycle,
+  candidateSiblingRepoPaths, cleanAgentSummaryText, collectDueReminders, computeFeatureBasePlan, computeHerdrMoveIndex,
+  computeHerdrMovePlan, computeSpaceSelection, createFolderId, descendantIds, encodePiSessionDirName,
+  fallbackPullRequestRefs, featureSpaceLayoutFlags, featureTree, findWorktreeMatch, folderDescendantSpaceIds, forkFocusedPiSession,
+  formatActivityAge, formatReminderBadge, formatReminderDetail, isPiTerminal, joinPath, latestActivityForSpaces,
+  matchPendingSpaceParent, matchRemoteForRepo, matchRepositoryForPullRequest, newSpaceAgentArgs, normalizeFollowUpEntry,
+  normalizeFollowUpMap, normalizePath, otherSpacesTree, parseGitRemoteRepo, parseGitRemotes, parsePiArgvFlags,
+  parsePullRequestDetails, parsePullRequestReference, parseReminderDuration, pathKey, primaryWorktreeIndex,
+  pullRequestUpstreamConfig, reparentOnDelete, resolveParentLabel, shouldCheckBranchPR, slug, spaceTree,
+  summarizeFollowUps, summarizeSpaceAgents, trackActivity, wouldIntroduceCycle,
 };
 
 export const PREFERENCES_KEY = "feature-spaces.preferences";
@@ -62,11 +66,69 @@ export function preferences() {
     featureColors: state.featureColors && typeof state.featureColors === "object" ? state.featureColors : {},
     spaceColors: state.spaceColors && typeof state.spaceColors === "object" ? state.spaceColors : {},
     folderColors: state.folderColors && typeof state.folderColors === "object" ? state.folderColors : {},
+    featureFollowUps: normalizeFollowUpMap(state.featureFollowUps),
+    spaceFollowUps: normalizeFollowUpMap(state.spaceFollowUps),
   };
 }
 
 export function savePreferences(next) {
   setShared(PREFERENCES_KEY, next);
+}
+
+function followUpKey(targetType) {
+  return targetType === "feature" ? "featureFollowUps" : "spaceFollowUps";
+}
+
+export function setNeedsInput(targetType, idOrIds, needsInput) {
+  const ids = [...new Set((Array.isArray(idOrIds) ? idOrIds : [idOrIds]).filter(Boolean))];
+  if (!ids.length) return;
+  const current = preferences();
+  const key = followUpKey(targetType);
+  const nextMap = { ...current[key] };
+  for (const id of ids) {
+    const existing = nextMap[id] ?? { needsInput: false, remindAt: null, note: "", notifiedAt: null };
+    const updated = normalizeFollowUpEntry({ ...existing, needsInput: Boolean(needsInput) });
+    if (updated) nextMap[id] = updated;
+    else delete nextMap[id];
+  }
+  savePreferences({ ...current, [key]: nextMap });
+}
+
+export function setReminder(targetType, targetId, { remindAt = null, note } = {}) {
+  if (!targetId) return;
+  const current = preferences();
+  const key = followUpKey(targetType);
+  const nextMap = { ...current[key] };
+  const existing = nextMap[targetId] ?? { needsInput: false, remindAt: null, note: "", notifiedAt: null };
+  const nextNote = note !== undefined ? String(note ?? "").trim() : existing.note;
+  const updated = normalizeFollowUpEntry({
+    ...existing,
+    remindAt,
+    note: remindAt ? nextNote : (existing.needsInput ? nextNote : ""),
+    notifiedAt: null,
+  });
+  if (updated) nextMap[targetId] = updated;
+  else delete nextMap[targetId];
+  savePreferences({ ...current, [key]: nextMap });
+}
+
+export function clearFollowUp(targetType, targetId, { clearNeedsInput = false, clearReminder = false } = {}) {
+  if (!targetId) return;
+  const current = preferences();
+  const key = followUpKey(targetType);
+  const existing = current[key][targetId];
+  if (!existing) return;
+  const nextMap = { ...current[key] };
+  const updated = normalizeFollowUpEntry({
+    ...existing,
+    needsInput: clearNeedsInput ? false : existing.needsInput,
+    remindAt: clearReminder ? null : existing.remindAt,
+    notifiedAt: clearReminder ? null : existing.notifiedAt,
+    note: (clearNeedsInput || !existing.needsInput) && (clearReminder || !existing.remindAt) ? "" : existing.note,
+  });
+  if (updated) nextMap[targetId] = updated;
+  else delete nextMap[targetId];
+  savePreferences({ ...current, [key]: nextMap });
 }
 
 export function createSpaceFolder(rawName, { initialSpaceId = null, initialSpaceIds = null, parentId = null } = {}) {
@@ -695,11 +757,23 @@ export async function ensureFeatureContext(feature, options = {}) {
 
 const PR_FIELDS = "number,title,url,state,isDraft,reviewDecision,headRefName,statusCheckRollup";
 
+export async function resolvePullRequestFallbackRefs(path) {
+  const cwd = normalizePath(path);
+  if (!cwd) return [];
+  const branchResult = await exec("git", ["branch", "--show-current"], { cwd, timeout: 5_000 }).catch(() => ({ code: 1, stdout: "" }));
+  const branch = branchResult.code === 0 ? String(branchResult.stdout ?? "").trim() : "";
+  if (!branch) return [];
+  const mergeResult = await exec("git", ["config", "--get", `branch.${branch}.merge`], { cwd, timeout: 5_000 }).catch(() => ({ code: 1, stdout: "" }));
+  const upstreamMerge = mergeResult.code === 0 ? String(mergeResult.stdout ?? "").trim() : "";
+  return fallbackPullRequestRefs(branch, upstreamMerge);
+}
+
 export async function fetchPullRequestForPath(path) {
   const cwd = normalizePath(path);
   if (!cwd) return { kind: "none", pr: null };
-  try {
-    const result = await exec("gh", ["pr", "view", "--json", PR_FIELDS], { cwd, timeout: 15_000 });
+  const query = async (ref = null) => {
+    const args = ref ? ["pr", "view", ref, "--json", PR_FIELDS] : ["pr", "view", "--json", PR_FIELDS];
+    const result = await exec("gh", args, { cwd, timeout: 15_000 });
     if (result.code === 0) {
       let data;
       try { data = JSON.parse(result.stdout ?? "{}"); }
@@ -710,6 +784,17 @@ export async function fetchPullRequestForPath(path) {
     const stderr = String(result.stderr ?? "").trim();
     if (/no pull requests? found/i.test(stderr)) return { kind: "none", pr: null };
     return { kind: "unavailable", pr: null, error: stderr || "PR lookup unavailable" };
+  };
+  try {
+    const direct = await query();
+    if (direct.kind !== "none") return direct;
+    // retry via upstream tracking ref or pr/<number>-* branch prefix when local name differs from PR head branch
+    const fallbackRefs = await resolvePullRequestFallbackRefs(cwd);
+    for (const ref of fallbackRefs) {
+      const attempt = await query(ref);
+      if (attempt.kind === "found") return attempt;
+    }
+    return direct;
   } catch (error) {
     return { kind: "unavailable", pr: null, error: String(error?.message ?? error) };
   }

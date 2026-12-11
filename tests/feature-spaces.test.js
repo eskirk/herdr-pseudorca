@@ -6,6 +6,8 @@ import {
   applyFeatureReorder,
   attentionForSpaces,
   candidateSiblingRepoPaths,
+  cleanAgentSummaryText,
+  collectDueReminders,
   computeFeatureBasePlan,
   computeHerdrMoveIndex,
   computeHerdrMovePlan,
@@ -13,27 +15,36 @@ import {
   createFolderId,
   descendantIds,
   encodePiSessionDirName,
+  fallbackPullRequestRefs,
+  featureSpaceLayoutFlags,
   featureTree,
   findWorktreeMatch,
   folderDescendantSpaceIds,
   forkFocusedPiSession,
   formatActivityAge,
+  formatReminderBadge,
+  formatReminderDetail,
   isPiTerminal,
   latestActivityForSpaces,
   matchPendingSpaceParent,
   matchRemoteForRepo,
   matchRepositoryForPullRequest,
   newSpaceAgentArgs,
+  normalizeFollowUpEntry,
+  normalizeFollowUpMap,
   otherSpacesTree,
   parseGitRemoteRepo,
   parseGitRemotes,
   parsePiArgvFlags,
   parsePullRequestDetails,
   parsePullRequestReference,
+  parseReminderDuration,
   primaryWorktreeIndex,
   pullRequestUpstreamConfig,
   reparentOnDelete,
   resolveParentLabel,
+  summarizeFollowUps,
+  summarizeSpaceAgents,
   resolvePiSessionForTerminal,
   shellWrapCommand,
   shouldCheckBranchPR,
@@ -758,4 +769,150 @@ test("matches parent worktrees and computes nested feature base plans", () => {
     "App",
   );
   assert.equal(resolveParentLabel({ parentId: null }), "No folder · top-level");
+});
+
+test("parses reminder durations, formats reminder labels, summarizes follow-ups, and deduplicates due notifications", () => {
+  const now = new Date(2026, 11, 9, 14, 0, 0, 0).getTime();
+
+  // bare numbers default to hours
+  assert.equal(parseReminderDuration("2", now).durationMs, 2 * 3600000);
+  assert.equal(parseReminderDuration("1.5", now).durationMs, 90 * 60000);
+  assert.equal(parseReminderDuration("45m", now).durationMs, 45 * 60000);
+  assert.equal(parseReminderDuration("in 2h 30m", now).durationMs, 150 * 60000);
+  assert.equal(parseReminderDuration("1d", now).durationMs, 24 * 3600000);
+  const tomorrow = parseReminderDuration("tomorrow", now);
+  assert.equal(new Date(tomorrow.remindAt).getHours(), 9);
+  assert.equal(new Date(tomorrow.remindAt).getDate(), 10);
+  assert.equal(parseReminderDuration("0", now), null);
+  assert.equal(parseReminderDuration("not-a-duration", now), null);
+  assert.equal(parseReminderDuration("500d", now), null);
+
+  // compact badges and detailed tooltips
+  assert.equal(formatReminderBadge(now - 5000, now), "Due");
+  assert.equal(formatReminderBadge(now + 30 * 60000, now), "30m");
+  assert.equal(formatReminderBadge(now + 2 * 3600000, now), "2h");
+  assert.equal(formatReminderBadge(now + 30 * 3600000, now), "1d");
+  assert.match(formatReminderDetail(now + 2 * 3600000, now), /^In 2h \(at 16:00\)$/);
+  assert.match(formatReminderDetail(now - 12 * 60000, now), /^Due 12m ago$/);
+
+  // normalization drops empty entries and keeps valid fields
+  assert.equal(normalizeFollowUpEntry({ needsInput: false, remindAt: null, note: "ignored" }), null);
+  const normalized = normalizeFollowUpMap({
+    sp1: { needsInput: true, note: "  answer review  " },
+    sp2: { needsInput: false, remindAt: now - 60000, note: "check deploy" },
+    sp3: { needsInput: false, remindAt: now + 3 * 3600000 },
+    empty: { needsInput: false },
+  });
+  assert.deepEqual(Object.keys(normalized), ["sp1", "sp2", "sp3"]);
+  assert.equal(normalized.sp1.note, "answer review");
+
+  // roll-up summary across descendants
+  const summary = summarizeFollowUps(Object.values(normalized), now);
+  assert.equal(summary.needsInput, true);
+  assert.equal(summary.needsInputCount, 1);
+  assert.equal(summary.due, true);
+  assert.equal(summary.dueCount, 1);
+  assert.equal(summary.scheduledCount, 1);
+  assert.equal(summary.nextRemindAt, now + 3 * 3600000);
+
+  // due reminders notify once per scheduled remindAt timestamp
+  const items = [
+    { id: "sp1", name: "PR Review" },
+    { id: "sp2", name: "Deploy Check" },
+    { id: "sp3", name: "Later Task" },
+  ];
+  const firstPass = collectDueReminders(items, normalized, now);
+  assert.equal(firstPass.changed, true);
+  assert.equal(firstPass.due.length, 1);
+  assert.equal(firstPass.due[0].id, "sp2");
+  assert.equal(firstPass.due[0].note, "check deploy");
+
+  const secondPass = collectDueReminders(items, firstPass.nextFollowUps, now + 15000);
+  assert.equal(secondPass.changed, false);
+  assert.equal(secondPass.due.length, 0);
+});
+
+test("maps layout display toggles and builds cleaned per-space agent summaries", () => {
+  assert.deepEqual(featureSpaceLayoutFlags(), {
+    showAgentSummary: true,
+    showAgentIndicator: true,
+    collapseOnlyRollups: true,
+  });
+  assert.deepEqual(
+    featureSpaceLayoutFlags({
+      space_agent_summary: false,
+      space_agent_indicator: false,
+      collapse_only_rollups: false,
+    }),
+    {
+      showAgentSummary: false,
+      showAgentIndicator: false,
+      collapseOnlyRollups: false,
+    },
+  );
+
+  // strips redundant "pi: <branch> — " prefixes and glyphs down to the actual task text
+  assert.equal(
+    cleanAgentSummaryText({
+      status: "working",
+      app: "pi",
+      title: "pi: feature-cuj-fix-event-loading — grafana assistant left some good feedback",
+      program: { key: "pi", name: "Pi" },
+    }),
+    "grafana assistant left some good feedback",
+  );
+  assert.equal(
+    cleanAgentSummaryText({
+      status: "idle",
+      app: "pi",
+      title: "π - delete-old-ff-f-uvh3k0",
+      program: { key: "pi", name: "Pi" },
+    }),
+    "Idle",
+  );
+  assert.equal(
+    cleanAgentSummaryText({
+      status: "blocked",
+      app: "claude-code",
+      title: "[ ! ] Approve bash command",
+      program: { key: "claude", name: "Claude Code" },
+    }),
+    "Approve bash command",
+  );
+
+  // prioritizes blocked > working > done > idle and tracks extra agents in the space
+  assert.equal(summarizeSpaceAgents([]), null);
+  const summary = summarizeSpaceAgents([
+    { pane: "p1", status: "idle", seq: 10, title: "pi: branch — older idle task", program: { key: "pi", name: "Pi" } },
+    { pane: "p2", status: "working", seq: 8, title: "pi: branch — active work", program: { key: "pi", name: "Pi" } },
+    { pane: "p3", status: "blocked", seq: 5, title: "pi: branch — need answer", program: { key: "pi", name: "Pi" } },
+  ]);
+  assert.equal(summary.status, "blocked");
+  assert.equal(summary.pane, "p3");
+  assert.equal(summary.text, "need answer");
+  assert.equal(summary.count, 3);
+  assert.equal(summary.extraCount, 2);
+  assert.equal(summary.workingCount, 1);
+  assert.equal(summary.blockedCount, 1);
+});
+
+test("derives fallback gh pr view refs when local branch name differs from PR head branch", () => {
+  // local pr/231-* tracking a teammate's differently named remote branch
+  assert.deepEqual(
+    fallbackPullRequestRefs(
+      "pr/231-teammate-docs-migration",
+      "refs/heads/teammate/docs-migration",
+    ),
+    ["teammate/docs-migration", "231"],
+  );
+  // refs/pull/<n>/head takes precedence and deduplicates against pr/<n>-* prefix
+  assert.deepEqual(
+    fallbackPullRequestRefs("pr/2266-feat-columns", "refs/pull/2266/head"),
+    ["2266"],
+  );
+  // local branch with no upstream still falls back to its pr/<n>- prefix
+  assert.deepEqual(fallbackPullRequestRefs("pr/704-fix-upload", ""), ["704"]);
+  // never falls back to main/master or to an identical remote branch name
+  assert.deepEqual(fallbackPullRequestRefs("feature/docs-updates", "refs/heads/main"), []);
+  assert.deepEqual(fallbackPullRequestRefs("feature/banner", "refs/heads/feature/banner"), []);
 });

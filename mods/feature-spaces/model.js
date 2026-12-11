@@ -1201,3 +1201,292 @@ export function resolveParentLabel({ parentId, folders = [], spaces = [], featur
   if (space) return space.name;
   return "No folder · top-level";
 }
+
+const MAX_REMINDER_MS = 365 * 86400000;
+
+export function normalizeFollowUpEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const needsInput = Boolean(raw.needsInput);
+  const rawRemindAt = Number(raw.remindAt);
+  const remindAt = Number.isFinite(rawRemindAt) && rawRemindAt > 0 ? Math.floor(rawRemindAt) : null;
+  const rawNotifiedAt = Number(raw.notifiedAt);
+  const notifiedAt = Number.isFinite(rawNotifiedAt) && rawNotifiedAt > 0 ? Math.floor(rawNotifiedAt) : null;
+  const note = String(raw.note ?? "").trim().slice(0, 200);
+  if (!needsInput && !remindAt) return null;
+  return { needsInput, remindAt, note, notifiedAt };
+}
+
+export function normalizeFollowUpMap(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const next = {};
+  for (const [id, value] of Object.entries(raw)) {
+    if (!id) continue;
+    const entry = normalizeFollowUpEntry(value);
+    if (entry) next[id] = entry;
+  }
+  return next;
+}
+
+// parses hours ("2", "1.5"), unit strings ("45m", "2h 30m", "1d"), or "tomorrow"
+export function parseReminderDuration(input, now = Date.now()) {
+  const raw = String(input ?? "").trim().toLowerCase();
+  if (!raw) return null;
+
+  if (raw === "tomorrow" || raw === "tomorrow morning" || raw === "tmrw") {
+    const target = new Date(now);
+    target.setDate(target.getDate() + 1);
+    target.setHours(9, 0, 0, 0);
+    const remindAt = target.getTime();
+    const durationMs = remindAt - now;
+    return durationMs > 0 ? { remindAt, durationMs, label: "Tomorrow 9am" } : null;
+  }
+
+  if (raw === "later" || raw === "this afternoon") {
+    const durationMs = 3 * 3600000;
+    return { remindAt: now + durationMs, durationMs, label: "3h" };
+  }
+
+  // bare numbers default to hours ("remind me in X hours")
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const hours = Number(raw);
+    if (!Number.isFinite(hours) || hours <= 0) return null;
+    const durationMs = Math.round(hours * 3600000);
+    if (durationMs < 60000 || durationMs > MAX_REMINDER_MS) return null;
+    return { remindAt: now + durationMs, durationMs, label: formatDurationCompact(durationMs) };
+  }
+
+  const cleaned = raw.replace(/^in\s+/, "").replace(/,/g, " ").trim();
+  const tokenPattern = /(\d+(?:\.\d+)?)\s*(d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\b/g;
+  let totalMs = 0;
+  let matchedLength = 0;
+  let match;
+  while ((match = tokenPattern.exec(cleaned)) !== null) {
+    const value = Number(match[1]);
+    if (!Number.isFinite(value) || value <= 0) return null;
+    const unit = match[2];
+    if (unit.startsWith("d")) totalMs += value * 86400000;
+    else if (unit.startsWith("h")) totalMs += value * 3600000;
+    else totalMs += value * 60000;
+    matchedLength += match[0].length;
+  }
+  const leftovers = cleaned.replace(tokenPattern, "").replace(/\band\b/g, "").trim();
+  if (!matchedLength || leftovers) return null;
+
+  const durationMs = Math.round(totalMs);
+  if (durationMs < 60000 || durationMs > MAX_REMINDER_MS) return null;
+  return { remindAt: now + durationMs, durationMs, label: formatDurationCompact(durationMs) };
+}
+
+function formatDurationCompact(ms) {
+  const minutes = Math.max(1, Math.round(ms / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  const remMins = minutes % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+export function formatReminderBadge(remindAt, now = Date.now()) {
+  const ts = Number(remindAt);
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const diff = ts - now;
+  if (diff <= 0) return "Due";
+  const minutes = Math.ceil(diff / 60000);
+  if (minutes < 1) return "<1m";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.round(diff / 3600000);
+  if (hours < 24) return `${Math.max(1, hours)}h`;
+  return `${Math.max(1, Math.round(diff / 86400000))}d`;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+export function formatReminderDetail(remindAt, now = Date.now()) {
+  const ts = Number(remindAt);
+  if (!Number.isFinite(ts) || ts <= 0) return "";
+  const diff = ts - now;
+  if (diff <= 0) {
+    const ago = formatActivityAge(-diff);
+    return !ago || ago === "<1m" ? "Due now" : `Due ${ago} ago`;
+  }
+  const target = new Date(ts);
+  const current = new Date(now);
+  const timeStr = `${pad2(target.getHours())}:${pad2(target.getMinutes())}`;
+  const sameDay = target.getFullYear() === current.getFullYear()
+    && target.getMonth() === current.getMonth()
+    && target.getDate() === current.getDate();
+  const tomorrow = new Date(current);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const isTomorrow = target.getFullYear() === tomorrow.getFullYear()
+    && target.getMonth() === tomorrow.getMonth()
+    && target.getDate() === tomorrow.getDate();
+  const when = sameDay
+    ? `at ${timeStr}`
+    : isTomorrow
+      ? `tomorrow at ${timeStr}`
+      : `${target.getMonth() + 1}/${target.getDate()} at ${timeStr}`;
+  return `In ${formatDurationCompact(diff)} (${when})`;
+}
+
+export function summarizeFollowUps(entries, now = Date.now()) {
+  let needsInputCount = 0;
+  let dueCount = 0;
+  let scheduledCount = 0;
+  let nextRemindAt = null;
+  const notes = [];
+  for (const raw of entries ?? []) {
+    const entry = normalizeFollowUpEntry(raw);
+    if (!entry) continue;
+    if (entry.needsInput) needsInputCount += 1;
+    if (entry.remindAt) {
+      if (entry.remindAt <= now) dueCount += 1;
+      else {
+        scheduledCount += 1;
+        if (nextRemindAt === null || entry.remindAt < nextRemindAt) nextRemindAt = entry.remindAt;
+      }
+    }
+    if (entry.note) notes.push(entry.note);
+  }
+  return {
+    needsInput: needsInputCount > 0,
+    needsInputCount,
+    due: dueCount > 0,
+    dueCount,
+    nextRemindAt,
+    scheduledCount,
+    notes,
+  };
+}
+
+// returns due un-notified reminders and an updated followUp map with notifiedAt stamped
+export function collectDueReminders(items, followUps, now = Date.now()) {
+  const normalized = normalizeFollowUpMap(followUps);
+  const byId = new Map((items ?? []).filter((item) => item?.id).map((item) => [item.id, item]));
+  const due = [];
+  let changed = false;
+  const nextFollowUps = { ...normalized };
+  for (const [id, entry] of Object.entries(normalized)) {
+    if (!entry.remindAt || entry.remindAt > now) continue;
+    if (entry.notifiedAt && entry.notifiedAt >= entry.remindAt) continue;
+    const item = byId.get(id);
+    if (!item) continue;
+    due.push({ id, name: item.name || id, remindAt: entry.remindAt, note: entry.note });
+    nextFollowUps[id] = { ...entry, notifiedAt: now };
+    changed = true;
+  }
+  return { due, changed, nextFollowUps };
+}
+
+const AGENT_URGENCY = { blocked: 4, working: 3, done: 2, idle: 1 };
+const AGENT_STATUS_FALLBACK = {
+  blocked: "Needs input",
+  working: "Working…",
+  done: "Ready for input",
+  idle: "Idle",
+};
+
+export function featureSpaceLayoutFlags(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  return {
+    showAgentSummary: opts.space_agent_summary !== false,
+    showAgentIndicator: opts.space_agent_indicator !== false,
+    collapseOnlyRollups: opts.collapse_only_rollups !== false,
+  };
+}
+
+// strips leading status glyphs and redundant "pi: <branch> — " prefixes so the 1-line summary shows the task
+export function cleanAgentSummaryText(agent) {
+  const fallback = AGENT_STATUS_FALLBACK[agent?.status] ?? "Active";
+  const rawTitle = String(agent?.title ?? "").replace(/\s+/g, " ").trim();
+  const programName = String(agent?.program?.name ?? "").trim().toLowerCase();
+  const programKey = String(agent?.program?.key ?? agent?.app ?? "").trim().toLowerCase();
+
+  let cleaned = rawTitle
+    .replace(/^(?:\[\s*[!.*✓]\s*\]\s*|[✋⏳✓✔●○◐◑◒◓✳✦⚡π]\uFE0F?\s*)+/u, "")
+    .trim();
+
+  // bare "π - <dir>" or "pi - <dir>" has no prompt summary yet
+  if (/^(?:-\s+)?[^\s]+$/.test(cleaned) && /^π\s*-/u.test(rawTitle)) {
+    cleaned = "";
+  }
+
+  // extract the prompt/task after "pi: <branch> — <task>"
+  const prefixed = cleaned.match(/^(?:pi|claude|codex|opencode|cursor)\s*:\s*(.+)$/i);
+  if (prefixed) {
+    const rest = prefixed[1].trim();
+    const dashIndex = rest.indexOf(" — ");
+    cleaned = dashIndex >= 0 ? rest.slice(dashIndex + 3).trim() : "";
+  }
+
+  const lower = cleaned.toLowerCase();
+  const looksLikePath = /^[~/]|^[A-Za-z]:\\/.test(cleaned);
+  const isRedundant = !cleaned
+    || looksLikePath
+    || lower === programName
+    || lower === programKey
+    || lower === String(agent?.address ?? "").toLowerCase()
+    || lower === String(agent?.space_name ?? "").trim().toLowerCase()
+    || /^\d+$/.test(cleaned);
+
+  if (!isRedundant) return cleaned;
+  const paneName = String(agent?.pane_name ?? "").trim();
+  if (paneName && paneName.toLowerCase() !== programName && paneName.toLowerCase() !== programKey) {
+    return paneName;
+  }
+  return fallback;
+}
+
+// builds fallback `gh pr view <ref>` targets when a local branch name differs from its PR branch
+export function fallbackPullRequestRefs(branch, upstreamMerge = "") {
+  const local = String(branch ?? "").trim();
+  const merge = String(upstreamMerge ?? "").trim();
+  const refs = [];
+  const add = (value) => {
+    const clean = String(value ?? "").trim();
+    if (clean && !refs.includes(clean)) refs.push(clean);
+  };
+  const pullMatch = merge.match(/^refs\/pull\/(\d+)\/head$/);
+  if (pullMatch) add(pullMatch[1]);
+  const headMatch = merge.match(/^refs\/heads\/(.+)$/);
+  if (headMatch) {
+    const remoteBranch = headMatch[1].trim();
+    if (remoteBranch && remoteBranch !== local && shouldCheckBranchPR(remoteBranch)) {
+      add(remoteBranch);
+    }
+  }
+  const localPullMatch = local.match(/^pr\/(\d+)(?:-|$)/);
+  if (localPullMatch) add(localPullMatch[1]);
+  return refs;
+}
+
+// picks the highest-priority agent in a space for the 1-line summary and status indicator
+export function summarizeSpaceAgents(spaceAgents = []) {
+  const list = (spaceAgents ?? []).filter(Boolean);
+  if (!list.length) return null;
+  const sorted = [...list].sort((a, b) =>
+    (AGENT_URGENCY[b.status] ?? 0) - (AGENT_URGENCY[a.status] ?? 0)
+    || Number(b.seq ?? 0) - Number(a.seq ?? 0),
+  );
+  const primary = sorted[0];
+  let workingCount = 0;
+  let blockedCount = 0;
+  for (const item of list) {
+    if (item.status === "working") workingCount += 1;
+    else if (item.status === "blocked") blockedCount += 1;
+  }
+  return {
+    primary,
+    status: primary.status ?? "idle",
+    count: list.length,
+    extraCount: Math.max(0, list.length - 1),
+    workingCount,
+    blockedCount,
+    text: cleanAgentSummaryText(primary),
+    program: primary.program ?? null,
+    pane: primary.pane ?? null,
+  };
+}

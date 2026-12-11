@@ -1,13 +1,14 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { HoverCard, Input, InputState, h_flex, v_flex } from "gpui-base";
-import { agents, checking, focused, layoutOptions, nextCommand, notify, openOverlay, panes, props, run, shared, spaces, terminals, theme, window } from "herdr";
+import { agents, checking, focused, layout, layoutOptions, nextCommand, notify, openOverlay, panes, props, run, setShared, shared, spaces, terminals, theme, window } from "herdr";
 import {
   CLEAR_SELECTION_KEY, PENDING_SPACE_PARENT_KEY, aggregatePullRequestStatus, applyDragDrop, applyFeatureReorder,
-  basename, computeHerdrMovePlan, computeSpaceSelection, consumePendingSpaceParent,
-  ensureFeatureContext, featureTree, fetchPullRequestForPath, forkPiSessionInHerdr,
-  formatActivityAge, latestActivityForSpaces, listRepositoryWorktrees, newSpaceAgentArgs, normalizePath, otherSpacesTree,
-  pathKey, preferences, readRegistry, renameFeature, renameSpaceFolder, savePreferences, setSpacesPinned,
-  shouldCheckBranchPR, statePathFrom, trackActivity, wouldIntroduceCycle,
+  basename, collectDueReminders, computeHerdrMovePlan, computeSpaceSelection, consumePendingSpaceParent,
+  ensureFeatureContext, featureSpaceLayoutFlags, featureTree, fetchPullRequestForPath, forkPiSessionInHerdr,
+  formatActivityAge, formatReminderBadge, formatReminderDetail, latestActivityForSpaces, listRepositoryWorktrees,
+  newSpaceAgentArgs, normalizePath, otherSpacesTree, pathKey, preferences, readRegistry, renameFeature,
+  renameSpaceFolder, savePreferences, setNeedsInput, setSpacesPinned, shouldCheckBranchPR, statePathFrom,
+  summarizeFollowUps, summarizeSpaceAgents, trackActivity, wouldIntroduceCycle,
 } from "./lib.js";
 import { initForm, initPicker, renderForm, renderPicker } from "./form.js";
 import { initMenu, renderMenu } from "./menus.js";
@@ -16,6 +17,29 @@ const PR_TTL_MS = 120_000;
 const PR_ERROR_TTL_MS = 60_000;
 const PR_CONCURRENCY = 3;
 const DRAG_THRESHOLD_PX = 5;
+const COLLAPSED_SECTIONS_KEY = "feature-spaces.collapsed-sections";
+const SPACES_AUTO_SHRUNK_KEY = "feature-spaces.auto-shrunk";
+const SPACES_EXPANDED_SIZE_KEY = "feature-spaces.expanded-size";
+const COLLAPSED_SPACES_PX = 108;
+
+function findLayoutNode(node, id) {
+  if (node?.id === id) return node;
+  for (const child of node?.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function readSavedSpacesSize() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SPACES_EXPANDED_SIZE_KEY) ?? "null");
+    if (!parsed || typeof parsed !== "object") return null;
+    if (typeof parsed.weight === "number" && parsed.weight > 0) return { weight: parsed.weight };
+    if (typeof parsed.px === "number" && parsed.px >= 130) return { px: parsed.px };
+  } catch {}
+  return null;
+}
 
 const PR_STYLE = {
   open: { icon: "mods/feature-spaces/pr-open.svg", color: "#3fb950", label: "Open" },
@@ -137,10 +161,14 @@ function buildRenderIndex(allSpaces, allPanes, allAgents, worktreeDetails) {
     return bestSpace;
   };
 
+  const agentsBySpace = new Map();
   const waitingBySpace = new Map();
   const workingBySpace = new Map();
   for (const agent of allAgents) {
     if (!agent?.space) continue;
+    const allForSpace = agentsBySpace.get(agent.space) ?? [];
+    allForSpace.push(agent);
+    agentsBySpace.set(agent.space, allForSpace);
     if (agent.status === "blocked" || agent.status === "done") {
       const list = waitingBySpace.get(agent.space) ?? [];
       list.push(agent);
@@ -155,6 +183,15 @@ function buildRenderIndex(allSpaces, allPanes, allAgents, worktreeDetails) {
   const sortWorking = (a, b) => Number(b.seq ?? 0) - Number(a.seq ?? 0);
   for (const list of waitingBySpace.values()) if (list.length > 1) list.sort(sortWaiting);
   for (const list of workingBySpace.values()) if (list.length > 1) list.sort(sortWorking);
+
+  const summaryCache = new Map();
+  const agentSummaryFor = (spaceId) => {
+    if (!spaceId) return null;
+    if (summaryCache.has(spaceId)) return summaryCache.get(spaceId);
+    const summary = summarizeSpaceAgents(agentsBySpace.get(spaceId));
+    summaryCache.set(spaceId, summary);
+    return summary;
+  };
 
   const emptyAttention = { status: null, count: 0, agent: null, working: false, workingCount: 0, workingAgent: null };
   const attentionFor = (spaceIds) => {
@@ -203,10 +240,12 @@ function buildRenderIndex(allSpaces, allPanes, allAgents, worktreeDetails) {
   };
 
   return {
+    spaceById,
     placeFor: (space) => (space ? (placeBySpace.get(space.id) ?? normalizePath(space.folder)) : ""),
     branchFor: (space) => (space ? (branchBySpace.get(space.id) ?? null) : null),
     findSpace: findSpaceByPath,
     attentionFor,
+    agentSummaryFor,
   };
 }
 
@@ -239,7 +278,10 @@ function button(id, label, t, action, tooltip) {
     .hover((style) => style.bg(t.hover).text_color(t.foreground))
     .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
     .on_mouse_down("left", stopEvent)
-    .on_click(action).child(label);
+    .on_click((event, cx) => {
+      cx.stop_propagation();
+      action(event, cx);
+    }).child(label);
 }
 
 function stopEvent(_event, cx) {
@@ -254,22 +296,30 @@ function checkSummary(pr) {
   return parts.join(" · ") || "No checks reported";
 }
 
-function treeGuides(lines, t) {
+function appIcon(program, size, t) {
+  if (!program?.icon) return null;
+  return program.tint
+    ? svg(program.icon).size(size).flex_none().text_color(t.muted)
+    : image(program.icon).size(size).flex_none();
+}
+
+function treeGuides(lines, t, height = 28) {
   if (!lines?.length) return [];
+  const elbowHeight = Math.min(15, Math.floor(height / 2));
   return lines.map((mark) => {
     if (mark === "├") {
-      return div().relative().w(14).h(28).mr(4).flex_none()
+      return div().relative().w(14).h(height).mr(4).flex_none()
         .child(div().absolute().left(0).top(0).bottom(0).w(1.5).bg(t.input))
-        .child(div().absolute().left(0).top(0).w(11).h(14).border_l(1.5).border_b(1.5).rounded_bl(5).border_color(t.input));
+        .child(div().absolute().left(0).top(0).w(11).h(elbowHeight).border_l(1.5).border_b(1.5).rounded_bl(5).border_color(t.input));
     }
     if (mark === "└") {
-      return div().self_start().w(11).h(15).mr(7).flex_none()
+      return div().self_start().w(11).h(elbowHeight).mr(7).flex_none()
         .border_l(1.5).border_b(1.5).rounded_bl(5).border_color(t.input);
     }
     if (mark === "│") {
-      return div().w(14).h(28).mr(4).flex_none().border_l(1.5).border_color(t.input);
+      return div().w(14).h(height).mr(4).flex_none().border_l(1.5).border_color(t.input);
     }
-    return div().w(14).h(28).mr(4).flex_none();
+    return div().w(14).h(height).mr(4).flex_none();
   });
 }
 
@@ -328,6 +378,10 @@ export default class FeatureSpaces extends View {
     catch { this.collapsed = new Set(); }
     try { this.collapsedSpaces = new Set(JSON.parse(localStorage.getItem("feature-spaces.collapsed-spaces") ?? "[]")); }
     catch { this.collapsedSpaces = new Set(); }
+    try { this.collapsedSections = new Set(JSON.parse(localStorage.getItem(COLLAPSED_SECTIONS_KEY) ?? "[]")); }
+    catch { this.collapsedSections = new Set(); }
+    this.spacesAutoShrunk = !checking() && localStorage.getItem(SPACES_AUTO_SHRUNK_KEY) === "true";
+    this.ignoreSpacesExpandUntil = 0;
     try { this.activityState = JSON.parse(localStorage.getItem("feature-spaces.activity") ?? "{}"); }
     catch { this.activityState = {}; }
     if (!this.activityState || typeof this.activityState !== "object" || Array.isArray(this.activityState)) {
@@ -341,6 +395,7 @@ export default class FeatureSpaces extends View {
     if (checking()) return;
     this.loadFeatures(cx);
     cx.timer.after(200, (cx) => this.syncActivity(cx));
+    cx.timer.after(1000, (cx) => this.checkDueReminders(cx));
     cx.timer.every(300, (cx) => {
       const attached = shared(PENDING_SPACE_PARENT_KEY) ? consumePendingSpaceParent(spaces()) : null;
       let changed = Boolean(attached);
@@ -367,6 +422,8 @@ export default class FeatureSpaces extends View {
       this.syncActivity(cx);
     });
     cx.timer.every(15000, (cx) => {
+      // check reminders even while the window is hidden so macOS notifications fire on time
+      this.checkDueReminders(cx);
       if (!window()?.visible) return;
       this.loadFeatures(cx);
       this.refreshPullRequests(cx, false);
@@ -388,7 +445,27 @@ export default class FeatureSpaces extends View {
         else if (command === "new-folder") this.openCreateFolder();
         else if (command === "fork-pi-session") cx.spawn(async () => forkPiSessionInHerdr({ direction: "right" }));
         else if (command === "fork-pi-session-down") cx.spawn(async () => forkPiSessionInHerdr({ direction: "down" }));
-        else if (command === "refresh") {
+        else if (command === "toggle-needs-input") {
+          const activeSpace = spaces().find((item) => item.active);
+          if (activeSpace) {
+            const wasNeedsInput = Boolean(preferences().spaceFollowUps[activeSpace.id]?.needsInput);
+            setNeedsInput("space", activeSpace.id, !wasNeedsInput);
+            cx.notify();
+            notify({
+              title: wasNeedsInput ? "Cleared needs input" : "Marked as needs input",
+              body: activeSpace.name,
+              level: "info",
+              timeout: 2000,
+            });
+          }
+        } else if (command === "remind-current-space") {
+          const activeSpace = spaces().find((item) => item.active);
+          if (activeSpace) this.openReminderDialog("space", activeSpace);
+        } else if (command === "toggle-section-features") {
+          this.toggleSection("features", cx);
+        } else if (command === "toggle-section-other") {
+          this.toggleSection("other", cx);
+        } else if (command === "refresh") {
           this.loadFeatures(cx);
           this.refreshPullRequests(cx, true);
         } else if (command.startsWith("toggle-")) {
@@ -443,6 +520,52 @@ export default class FeatureSpaces extends View {
     if (mapChanged) cx.notify();
   }
 
+  // fires one-shot notifications when scheduled space or feature reminders come due
+  checkDueReminders(cx) {
+    const prefs = preferences();
+    const hasFeatureFollowUps = Object.keys(prefs.featureFollowUps).length > 0;
+    const hasSpaceFollowUps = Object.keys(prefs.spaceFollowUps).length > 0;
+    if (!hasFeatureFollowUps && !hasSpaceFollowUps) return;
+    const now = Date.now();
+    const featureDue = hasFeatureFollowUps
+      ? collectDueReminders(this.features, prefs.featureFollowUps, now)
+      : { due: [], changed: false, nextFollowUps: prefs.featureFollowUps };
+    const spaceDue = hasSpaceFollowUps
+      ? collectDueReminders(spaces(), prefs.spaceFollowUps, now)
+      : { due: [], changed: false, nextFollowUps: prefs.spaceFollowUps };
+    if (!featureDue.changed && !spaceDue.changed) return;
+    savePreferences({
+      ...prefs,
+      featureFollowUps: featureDue.nextFollowUps,
+      spaceFollowUps: spaceDue.nextFollowUps,
+    });
+    for (const item of [...featureDue.due, ...spaceDue.due]) {
+      notify({
+        title: `Reminder · ${item.name}`,
+        body: item.note || "Time to return to this workspace.",
+        level: "warning",
+        timeout: 8000,
+      });
+    }
+    cx.notify();
+  }
+
+  openReminderDialog(targetType, target) {
+    openOverlay({
+      mod: "feature-spaces",
+      kind: "dialog",
+      width: 460,
+      height: 410,
+      props: {
+        ...this.options,
+        mode: "reminder",
+        statePath: this.statePath,
+        targetType,
+        target,
+      },
+    });
+  }
+
   slug(name) {
     return String(name ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   }
@@ -458,6 +581,17 @@ export default class FeatureSpaces extends View {
         }));
         this.worktreeDetails = new Map(details.flat().map((worktree) => [pathKey(worktree.path), worktree]));
         this.features = state.features.filter((feature) => Array.isArray(feature.worktrees) && feature.worktrees.length > 0);
+        const featureMeta = this.features.map((feature) => ({
+          id: feature.id,
+          name: feature.name,
+          rootPath: feature.rootPath ?? null,
+          worktrees: Array.isArray(feature.worktrees) ? feature.worktrees : [],
+        }));
+        const metaKey = JSON.stringify(featureMeta);
+        if (metaKey !== this.lastPublishedFeatureMeta) {
+          this.lastPublishedFeatureMeta = metaKey;
+          setShared("feature-spaces.feature-meta", featureMeta);
+        }
         this.error = null;
       } catch (error) {
         this.error = String(error?.message ?? error);
@@ -531,6 +665,60 @@ export default class FeatureSpaces extends View {
     if (!entry || entry.result?.kind !== "found") return null;
     if (branch && entry.branch && entry.branch !== branch) return null;
     return entry.result.pr;
+  }
+
+  // collects deduplicated pull requests and refresh targets across a list of space ids
+  collectPullRequestsForSpaces(spaceIds, idx, prs = [], prTargets = [], seenUrls = new Set()) {
+    for (const id of spaceIds ?? []) {
+      const space = idx.spaceById.get(id);
+      if (!space || space.machine) continue;
+      const location = idx.placeFor(space) || space.folder;
+      const branch = idx.branchFor(space);
+      if (shouldCheckBranchPR(branch)) {
+        prTargets.push({ key: pathKey(location), path: normalizePath(location), branch });
+      }
+      const pr = this.pullRequestForPath(location, branch);
+      if (pr && !seenUrls.has(pr.url)) {
+        seenUrls.add(pr.url);
+        prs.push(pr);
+      }
+    }
+    return { prs, prTargets };
+  }
+
+  toggleSection(section, cx) {
+    if (this.collapsedSections.has(section)) this.collapsedSections.delete(section);
+    else this.collapsedSections.add(section);
+    try { localStorage.setItem(COLLAPSED_SECTIONS_KEY, JSON.stringify([...this.collapsedSections])); } catch {}
+
+    // when both sidebar space sections are collapsed, shrink the Spaces block so Agents gets the reclaimed room
+    const bothCollapsed = this.collapsedSections.has("features") && this.collapsedSections.has("other");
+    const root = layout();
+    const spacesNode = findLayoutNode(root, "spaces");
+    const agentsNode = findLayoutNode(root, "agents");
+    if (bothCollapsed) {
+      const agentsExpanded = agentsNode?.size?.weight !== undefined || (agentsNode?.size?.px ?? 100) > 56;
+      if (agentsExpanded && spacesNode) {
+        const currentSize = spacesNode.size;
+        if (currentSize && ((typeof currentSize.weight === "number" && currentSize.weight > 0) || (typeof currentSize.px === "number" && currentSize.px >= 130))) {
+          try { localStorage.setItem(SPACES_EXPANDED_SIZE_KEY, JSON.stringify(currentSize)); } catch {}
+          if (typeof currentSize.weight === "number" && currentSize.weight > 0) {
+            setShared("feature-spaces.expandedWeight", currentSize.weight);
+          }
+        }
+        this.spacesAutoShrunk = true;
+        try { localStorage.setItem(SPACES_AUTO_SHRUNK_KEY, "true"); } catch {}
+        this.ignoreSpacesExpandUntil = Date.now() + 500;
+        run("layout.resize", { id: "spaces", px: COLLAPSED_SPACES_PX });
+      }
+    } else if (this.spacesAutoShrunk) {
+      const restored = readSavedSpacesSize() ?? { weight: 1 };
+      this.spacesAutoShrunk = false;
+      try { localStorage.setItem(SPACES_AUTO_SHRUNK_KEY, "false"); } catch {}
+      this.ignoreSpacesExpandUntil = Date.now() + 500;
+      run("layout.resize", { id: "spaces", ...restored });
+    }
+    cx.notify();
   }
 
   toggle(featureId, cx) {
@@ -917,7 +1105,7 @@ export default class FeatureSpaces extends View {
     const pullUrls = this.selectedPullUrls(entries, allPanes);
     const prefs = preferences();
     const anyNested = entries.some(({ space }) => Boolean(prefs.spaceParents[space.id]));
-    const rows = 6 + Number(anyNested) + (pullUrls.length > 0 ? 2 : 0);
+    const rows = 7 + Number(anyNested) + (pullUrls.length > 0 ? 2 : 0);
     openOverlay({
       mod: "feature-spaces",
       kind: "popup",
@@ -1001,6 +1189,7 @@ export default class FeatureSpaces extends View {
     if (!entries.length) return null;
     const ids = entries.map((entry) => entry.space.id);
     const allPinned = ids.every((id) => ui.pinnedSpaces.includes(id));
+    const allNeedsInput = ids.every((id) => Boolean(ui.spaceFollowUps[id]?.needsInput));
     const iconBtn = (id, iconPath, tip, action, danger = false) =>
       h_flex().id(id).size(22).flex_none().items_center().justify_center().rounded(5).cursor_pointer()
         .text_color(danger ? t.blocked : t.muted)
@@ -1022,6 +1211,10 @@ export default class FeatureSpaces extends View {
       .child(iconBtn("bulk-bar-color", "mods/workspace-chrome/square.svg", "Assign color to selected spaces", () =>
         this.openBulkColorPicker(entries, "pointer"),
       ))
+      .child(iconBtn("bulk-bar-needs-input", "mods/feature-spaces/bell.svg", allNeedsInput ? "Clear needs input on selected" : "Mark selected as needs input", (_event, cx) => {
+        setNeedsInput("space", ids, !allNeedsInput);
+        cx.notify();
+      }, allNeedsInput))
       .child(iconBtn("bulk-bar-pin", `mods/workspace-chrome/${allPinned ? "pin-off" : "pin"}.svg`, allPinned ? "Unpin selected spaces" : "Pin selected spaces", (_event, cx) => {
         setSpacesPinned(ids, !allPinned);
         cx.notify();
@@ -1060,8 +1253,40 @@ export default class FeatureSpaces extends View {
         pullUrls.push(pr.url);
       }
     }
-    const hasIssue = Boolean(preferences().featureIssues[feature.id]);
-    const rows = 8 + Number(pullUrls.length > 0) + Number(hasIssue);
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const prefs = preferences();
+    const childrenByParent = this.spaceChildrenByParent(
+      allSpaces,
+      prefs.spaceParents,
+      new Set(prefs.pinnedSpaces),
+      prefs.spaceOrder,
+      this.features.map((item) => item.id),
+    );
+    const nestedSpaceIds = new Set(collectDescendantIds(feature.id, childrenByParent));
+    const rootPath = normalizePath(feature.rootPath);
+    const contextSpace = rootPath ? findSpace(rootPath, allSpaces, allPanes) : null;
+    if (contextSpace) {
+      for (const id of collectDescendantIds(contextSpace.id, childrenByParent)) nestedSpaceIds.add(id);
+    }
+    for (const path of feature.worktrees ?? []) {
+      const memberSpace = findSpace(path, allSpaces, allPanes);
+      if (memberSpace) {
+        for (const id of collectDescendantIds(memberSpace.id, childrenByParent)) nestedSpaceIds.add(id);
+      }
+    }
+    for (const space of allSpaces) {
+      if (!nestedSpaceIds.has(space.id) || space.machine) continue;
+      const location = place(space, allPanes) || space.folder;
+      const branch = spaceBranch(space, allPanes, this.worktreeDetails);
+      const pr = this.pullRequestForPath(location, branch);
+      if (pr?.url && !seen.has(pr.url)) {
+        seen.add(pr.url);
+        pullUrls.push(pr.url);
+      }
+    }
+    const hasIssue = Boolean(prefs.featureIssues[feature.id]);
+    const rows = 10 + Number(pullUrls.length > 0) + Number(hasIssue);
     openOverlay({
       mod: "feature-spaces", kind: "popup", at: at ?? "pointer", width: 250, height: 54 + rows * 36,
       props: { ...this.options, mode: "feature-menu", statePath: this.statePath, feature, pullUrls },
@@ -1100,7 +1325,7 @@ export default class FeatureSpaces extends View {
     const branch = space.machine ? null : spaceBranch(space, allPanes, this.worktreeDetails);
     const pr = space.machine ? null : this.pullRequestForPath(worktreePath || space.folder, branch);
     const ownerFeature = this.ownerFeatureForSpace(space.id, allSpaces, allPanes, preferences().spaceParents);
-    const rows = 8 + Number(Boolean(ownerFeature)) + Number(Boolean(pr?.url));
+    const rows = 10 + Number(Boolean(ownerFeature)) + Number(Boolean(pr?.url));
     openOverlay({
       mod: "feature-spaces", kind: "popup", at: at ?? "pointer", width: 245, height: 54 + rows * 36,
       props: {
@@ -1251,6 +1476,80 @@ export default class FeatureSpaces extends View {
       .trigger(trigger).content(this.activePrCardId === id ? buildCard() : div());
   }
 
+  // renders manual "needs input" and reminder pills for a space, feature, or collapsed rollup
+  followUpBadges(id, { targetType = null, target = null, own = null, rollup = null, showScheduledRollup = false, now = Date.now() }, t) {
+    const badges = [];
+    if (own?.needsInput && targetType && target) {
+      const tip = `Marked as needs input${own.note ? ` — ${own.note}` : ""} · click to clear`;
+      badges.push(
+        h_flex().id(`${id}-needs-input`).h(18).px(5).gap(3).flex_none().items_center().justify_center()
+          .rounded(5).bg(`${t.blocked}26`).text_color(t.blocked).text_size(9.5).font_semibold()
+          .cursor_pointer().hover((style) => style.bg(`${t.blocked}3d`)).tooltip(tip)
+          .on_mouse_down("left", stopEvent)
+          .on_click((_event, cx) => {
+            cx.stop_propagation();
+            setNeedsInput(targetType, target.id, false);
+            cx.notify();
+          })
+          .child(svg("mods/feature-spaces/bell.svg").size(10).flex_none())
+          .child("Input"),
+      );
+    } else if (rollup?.needsInput) {
+      const count = rollup.needsInputCount;
+      const tip = count === 1 ? "1 item inside marked as needs input" : `${count} items inside marked as needs input`;
+      badges.push(
+        h_flex().id(`${id}-needs-input-rollup`).h(18).px(5).gap(3).flex_none().items_center().justify_center()
+          .rounded(5).bg(`${t.blocked}1c`).text_color(t.blocked).text_size(9.5).font_semibold()
+          .tooltip(tip)
+          .child(svg("mods/feature-spaces/bell.svg").size(10).flex_none())
+          .child(count > 1 ? String(count) : "Input"),
+      );
+    }
+
+    if (own?.remindAt && targetType && target) {
+      const due = own.remindAt <= now;
+      const label = formatReminderBadge(own.remindAt, now);
+      const detail = formatReminderDetail(own.remindAt, now);
+      const tip = `${detail}${own.note ? ` — ${own.note}` : ""} · click to edit or clear`;
+      badges.push(
+        h_flex().id(`${id}-reminder`).h(18).px(5).gap(3).flex_none().items_center().justify_center()
+          .rounded(5).cursor_pointer().text_size(9.5).font_medium()
+          .bg(due ? `${t.blocked}26` : t.raised)
+          .text_color(due ? t.blocked : t.accent)
+          .hover((style) => style.bg(due ? `${t.blocked}3d` : t.hover))
+          .tooltip(tip)
+          .on_mouse_down("left", stopEvent)
+          .on_click((_event, cx) => {
+            cx.stop_propagation();
+            this.openReminderDialog(targetType, target);
+          })
+          .child(svg("mods/workspace-chrome/clock.svg").size(10).flex_none())
+          .child(label),
+      );
+    } else if (rollup?.due) {
+      const count = rollup.dueCount;
+      const tip = count === 1 ? "1 reminder due inside" : `${count} reminders due inside`;
+      badges.push(
+        h_flex().id(`${id}-reminder-due-rollup`).h(18).px(5).gap(3).flex_none().items_center().justify_center()
+          .rounded(5).bg(`${t.blocked}26`).text_color(t.blocked).text_size(9.5).font_semibold()
+          .tooltip(tip)
+          .child(svg("mods/workspace-chrome/clock.svg").size(10).flex_none())
+          .child(count > 1 ? `Due · ${count}` : "Due"),
+      );
+    } else if (showScheduledRollup && rollup?.nextRemindAt) {
+      const label = formatReminderBadge(rollup.nextRemindAt, now);
+      const detail = formatReminderDetail(rollup.nextRemindAt, now);
+      badges.push(
+        h_flex().id(`${id}-reminder-sched-rollup`).h(18).px(5).gap(3).flex_none().items_center().justify_center()
+          .rounded(5).bg(t.raised).text_color(t.dim).text_size(9.5)
+          .tooltip(`Next reminder inside: ${detail}`)
+          .child(svg("mods/workspace-chrome/clock.svg").size(10).flex_none())
+          .child(label),
+      );
+    }
+    return badges;
+  }
+
   activityAge(at, now, t) {
     if (!at) return null;
     const label = formatActivityAge(now - at);
@@ -1258,7 +1557,68 @@ export default class FeatureSpaces extends View {
     return div().flex_none().text_size(11).text_color(t.dim).child(label);
   }
 
-  groupHeader(feature, count, t, depth, lines, color, pinned, issue, attention, prs, prTargets, activityAt, now) {
+  // compact status marker on spaces that have an agent running (including idle agents)
+  agentIndicator(id, agentSummary, t) {
+    if (!agentSummary) return null;
+    const status = agentSummary.status;
+    const programLabel = agentSummary.program?.name || agentSummary.primary?.app || "Agent";
+    const extra = agentSummary.extraCount > 0 ? ` (+${agentSummary.extraCount} more)` : "";
+    const tip = `${programLabel} · ${status}${agentSummary.text ? ` — ${agentSummary.text}` : ""}${extra} · click to focus`;
+    let glyph;
+    if (status === "working") {
+      glyph = svg("mods/workspace-chrome/spinner.svg").size(11).text_color(t.working).spin(900);
+    } else if (status === "blocked") {
+      glyph = div().size(7).rounded_full().bg(t.blocked);
+    } else if (status === "done") {
+      glyph = div().size(7).rounded_full().bg(t.done ?? t.ansi2);
+    } else {
+      glyph = div().size(7).rounded_full().border(1.5).border_color(t.idle ?? t.dim);
+    }
+    return h_flex().id(id).size(16).flex_none().items_center().justify_center().rounded(4).cursor_pointer()
+      .hover((style) => style.bg(t.hover)).tooltip(tip)
+      .on_mouse_down("left", stopEvent)
+      .on_click((_event, cx) => {
+        cx.stop_propagation();
+        if (agentSummary.pane) run("pane.focus", { pane: agentSummary.pane });
+      })
+      .child(glyph);
+  }
+
+  // one-line subtext beneath a space row summarizing its highest-priority agent
+  agentSummaryRow(id, agentSummary, leftPadPx, t) {
+    if (!agentSummary) return null;
+    const status = agentSummary.status;
+    const icon = appIcon(agentSummary.program, 11, t);
+    const fullTitle = agentSummary.primary?.title || agentSummary.text;
+    const extra = agentSummary.extraCount > 0 ? ` · ${agentSummary.count} agents` : "";
+    const tip = `${fullTitle}${extra} · click to focus agent`;
+    let marker;
+    if (status === "working") {
+      marker = svg("mods/workspace-chrome/spinner.svg").size(10).flex_none().text_color(t.working).spin(900);
+    } else if (status === "blocked") {
+      marker = div().size(6).flex_none().rounded_full().bg(t.blocked);
+    } else if (status === "done") {
+      marker = div().size(6).flex_none().rounded_full().bg(t.done ?? t.ansi2);
+    } else {
+      marker = div().size(6).flex_none().rounded_full().border(1.25).border_color(t.idle ?? t.dim);
+    }
+    const textColor = status === "blocked" ? t.blocked : status === "working" ? t.muted : t.dim;
+    return h_flex().id(id).h(17).pl(leftPadPx).pr(2).gap(5).items_center().min_w(0).rounded(4)
+      .cursor_pointer().hover((style) => style.text_color(t.foreground)).tooltip(tip)
+      .on_mouse_down("left", stopEvent)
+      .on_click((_event, cx) => {
+        cx.stop_propagation();
+        if (agentSummary.pane) run("pane.focus", { pane: agentSummary.pane });
+      })
+      .child(marker)
+      .when(Boolean(icon), (el) => el.child(icon))
+      .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(textColor).child(agentSummary.text))
+      .when(agentSummary.extraCount > 0, (el) => el.child(
+        div().flex_none().px(4).rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child(`+${agentSummary.extraCount}`),
+      ));
+  }
+
+  groupHeader(feature, count, t, depth, lines, color, pinned, issue, attention, prs, prTargets, activityAt, now, followUp = {}) {
     const collapsed = this.collapsed.has(feature.id);
     const editing = this.renaming?.kind === "feature" && this.renaming.id === feature.id;
     const isDragged = this.drag?.active && this.drag.section === "feature" && this.drag.id === feature.id;
@@ -1267,6 +1627,14 @@ export default class FeatureSpaces extends View {
     const bell = this.attentionBell(`feature-bell-${feature.id}`, attention, t);
     const spinner = this.workingSpinner(`feature-spin-${feature.id}`, attention, t);
     const age = this.activityAge(activityAt, now, t);
+    const followBadges = this.followUpBadges(`feature-fu-${feature.id}`, {
+      targetType: "feature",
+      target: feature,
+      own: followUp.own ?? null,
+      rollup: followUp.rollup ?? null,
+      showScheduledRollup: collapsed,
+      now,
+    }, t);
     const pr = this.prBadge(
       `feature-pr-${feature.id}`,
       feature.name,
@@ -1276,8 +1644,8 @@ export default class FeatureSpaces extends View {
       t,
     );
     return h_flex().relative().id(`feature-group-${feature.id}`).h(28).flex_none()
-      .pl(depth > 0 ? 18 : 8).pr(8).gap(6).items_center()
-      .rounded(7).cursor_pointer().text_size(12).text_color(t.foreground).hover((style) => style.bg(t.hover))
+      .pl(6).pr(6).gap(6).items_center()
+      .rounded(7).cursor_pointer().text_size(depth === 0 ? 12 : 11.5).text_color(t.foreground).hover((style) => style.bg(t.hover))
       .when(isDragged, (el) => el.opacity(0.45))
       .on_mouse_down("left", (event) => this.beginDrag("feature", "feature", feature.id, event))
       .on_mouse_move((event, cx) => this.hoverDrop("feature", "feature", feature.id, event, cx))
@@ -1296,16 +1664,16 @@ export default class FeatureSpaces extends View {
         this.toggle(feature.id, cx);
       })
       .on_mouse_down("right", (event, cx) => { cx.stop_propagation(); this.openFeatureMenu(feature, event?.position); })
-      .children(treeGuides(lines, t))
       .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
       .child(div().size(8).flex_none().rounded(3).bg(color ?? t.dim))
       .child(editing
         ? this.inlineRenameBox(t)
         : h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).truncate().child(feature.name))
+          .child(div().min_w(0).truncate().when(depth === 0, (el) => el.font_semibold()).when(depth > 0, (el) => el.font_medium()).child(feature.name))
           .child(div().flex_none().text_color(t.dim).text_size(10.5).child(String(count))))
       .when(Boolean(issue), (el) => el.child(div().flex_none().text_color(t.accent).text_size(9.5).child(`#${issue.number}`)))
       .when(Boolean(pr), (el) => el.child(pr))
+      .children(followBadges)
       .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
       .when(Boolean(age), (el) => el.child(age))
       .when(Boolean(bell), (el) => el.child(bell))
@@ -1317,7 +1685,8 @@ export default class FeatureSpaces extends View {
   featureRow(feature, label, path, space, t, action, options = {}) {
     const {
       icon = "branch", depth = 0, hasChildren = false, collapsed = false,
-      attention = null, pullRequest = null, branch = null, activityAt = null, now = Date.now(),
+      attention = null, pullRequest = null, extraPrs = [], extraPrTargets = [], branch = null, activityAt = null, now = Date.now(),
+      followUp = null, agentSummary = null, flags = featureSpaceLayoutFlags(),
     } = options;
     const ui = preferences();
     const pinned = space && ui.pinnedSpaces.includes(space.id);
@@ -1331,17 +1700,73 @@ export default class FeatureSpaces extends View {
     const editing = Boolean(space) && this.renaming?.kind === "space" && this.renaming.id === space.id;
     const bell = this.attentionBell(`member-bell-${feature.id}-${space?.id ?? encodeURIComponent(label)}`, attention, t);
     const spinner = this.workingSpinner(`member-spin-${feature.id}-${space?.id ?? encodeURIComponent(label)}`, attention, t);
+    const agentDot = flags.showAgentIndicator && agentSummary && !bell && !spinner
+      ? this.agentIndicator(`member-agent-${feature.id}-${space?.id ?? encodeURIComponent(label)}`, agentSummary, t)
+      : null;
+    const showSummary = flags.showAgentSummary && Boolean(agentSummary);
+    const summaryLine = showSummary
+      ? this.agentSummaryRow(`member-summary-${feature.id}-${space?.id ?? encodeURIComponent(label)}`, agentSummary, (hasChildren && space ? 20 : 0) + 18, t)
+      : null;
     const age = space ? this.activityAge(activityAt, now, t) : null;
-    const pr = pullRequest ? this.prBadge(
+    const followBadges = space ? this.followUpBadges(`member-fu-${space.id}`, {
+      targetType: "space",
+      target: space,
+      own: ui.spaceFollowUps[space.id] ?? null,
+      rollup: followUp?.rollup ?? null,
+      showScheduledRollup: collapsed,
+      now,
+    }, t) : [];
+    const memberPrs = [];
+    const seenMemberPrUrls = new Set();
+    if (pullRequest) {
+      memberPrs.push(pullRequest);
+      seenMemberPrUrls.add(pullRequest.url);
+    }
+    for (const item of extraPrs) {
+      if (item && !seenMemberPrUrls.has(item.url)) {
+        seenMemberPrUrls.add(item.url);
+        memberPrs.push(item);
+      }
+    }
+    const memberPrTargets = [
+      ...(branch ? [{ key: pathKey(path), path: normalizePath(path), branch }] : []),
+      ...extraPrTargets,
+    ];
+    const pr = memberPrs.length ? this.prBadge(
       `member-pr-${feature.id}-${encodeURIComponent(pathKey(path) || label)}`,
       displayLabel,
-      branch || pullRequest.headRefName || "",
-      [pullRequest],
-      branch ? [{ key: pathKey(path), path: normalizePath(path), branch }] : [],
+      branch || memberPrs[0]?.headRefName || "",
+      memberPrs,
+      memberPrTargets,
       t,
     ) : null;
-    return h_flex().id(`feature-member-${feature.id}-${encodeURIComponent(label)}`).h(27).flex_none()
-      .pl((hasChildren ? 18 : 30) + depth * 18).pr(8).gap(6).items_center().rounded(7)
+    const topLine = h_flex().h(showSummary ? 22 : 25).gap(6).items_center().min_w(0)
+      .when(hasChildren && Boolean(space), (el) => el.child(
+        h_flex().id(`member-toggle-${space.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
+          .hover((style) => style.bg(t.hover))
+          .on_mouse_down("left", stopEvent)
+          .on_click((_event, cx) => { cx.stop_propagation(); this.toggleSpace(space.id, cx); })
+          .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(10).text_color(t.dim)),
+      ))
+      .child(svg(`mods/workspace-chrome/${icon}.svg`).size(12).flex_none().text_color(multiSelected ? t.accent : (color ?? t.dim)))
+      .child(editing ? this.inlineRenameBox(t) : div().flex_1().min_w(0).truncate().child(displayLabel))
+      .when(Boolean(pr), (el) => el.child(pr))
+      .children(followBadges)
+      .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
+      .when(Boolean(age), (el) => el.child(age))
+      .when(Boolean(bell), (el) => el.child(bell))
+      .when(Boolean(spinner), (el) => el.child(spinner))
+      .when(Boolean(agentDot), (el) => el.child(agentDot))
+      .when(space?.active && !bell && !spinner && !agentDot, (el) => el.child(div().flex_none().text_color(t.ansi2).child("●")))
+      .when(!space, (el) => el.child(div().flex_none().text_color(t.dim).text_size(10).child(path ? "not open" : "set up")));
+
+    // nested sub-features already live inside an indented card + left rail, so rows only need local padding
+    const rowLeftPad = depth > 0
+      ? (hasChildren ? 2 : 6)
+      : (hasChildren ? 10 : 20);
+    return v_flex().id(`feature-member-${feature.id}-${encodeURIComponent(label)}`).flex_none()
+      .py(showSummary ? 3 : 1)
+      .pl(rowLeftPad).pr(6).rounded(7)
       .border_1().border_color(multiSelected ? t.accent : `${t.chrome}00`)
       .cursor_pointer().text_size(11.5)
       .text_color(space ? t.foreground : t.dim)
@@ -1359,22 +1784,8 @@ export default class FeatureSpaces extends View {
         action(event, cx);
       })
       .on_mouse_down("right", (event, cx) => { if (space) this.handleSpaceContextMenu(space, path, event, cx); })
-      .when(hasChildren && Boolean(space), (el) => el.child(
-        h_flex().id(`member-toggle-${space.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
-          .hover((style) => style.bg(t.hover))
-          .on_mouse_down("left", stopEvent)
-          .on_click((_event, cx) => { cx.stop_propagation(); this.toggleSpace(space.id, cx); })
-          .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(10).text_color(t.dim)),
-      ))
-      .child(svg(`mods/workspace-chrome/${icon}.svg`).size(12).flex_none().text_color(multiSelected ? t.accent : (color ?? t.dim)))
-      .child(editing ? this.inlineRenameBox(t) : div().flex_1().min_w(0).truncate().child(displayLabel))
-      .when(Boolean(pr), (el) => el.child(pr))
-      .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
-      .when(Boolean(age), (el) => el.child(age))
-      .when(Boolean(bell), (el) => el.child(bell))
-      .when(Boolean(spinner), (el) => el.child(spinner))
-      .when(space?.active && !bell && !spinner, (el) => el.child(div().flex_none().text_color(t.ansi2).child("●")))
-      .when(!space, (el) => el.child(div().flex_none().text_color(t.dim).text_size(10).child(path ? "not open" : "set up")));
+      .child(topLine)
+      .when(Boolean(summaryLine), (el) => el.child(summaryLine));
   }
 
   featureRepositoryCount(feature) {
@@ -1432,7 +1843,7 @@ export default class FeatureSpaces extends View {
     return children;
   }
 
-  renderNestedSpaceChildren(parentId, baseDepth, leadLines, childrenByParent, idx, activityBySpace, now, t, ui, visited) {
+  renderNestedSpaceChildren(parentId, baseDepth, leadLines, childrenByParent, idx, activityBySpace, now, t, ui, visited, flags, leftPadPx = null) {
     const rows = [];
     const children = childrenByParent.get(parentId) ?? [];
     children.forEach((child, index) => {
@@ -1445,6 +1856,8 @@ export default class FeatureSpaces extends View {
       const nestedIds = collapsed ? collectDescendantIds(child.id, childrenByParent) : [];
       const attention = idx.attentionFor([child.id, ...nestedIds]);
       const activityAt = latestActivityForSpaces([child.id, ...nestedIds], activityBySpace);
+      const rollup = nestedIds.length ? summarizeFollowUps(nestedIds.map((id) => ui.spaceFollowUps[id]), now) : null;
+      const nestedPrs = nestedIds.length ? this.collectPullRequestsForSpaces(nestedIds, idx) : { prs: [], prTargets: [] };
       const lines = [...leadLines, isLast ? "└" : "├"];
       rows.push(this.spaceRow(child, idx, t, ui, {
         depth: baseDepth,
@@ -1454,12 +1867,17 @@ export default class FeatureSpaces extends View {
         attention,
         activityAt,
         now,
-        extraIndentPx: 14,
+        extraIndentPx: 6,
+        leftPadPx,
         draggable: false,
+        followUp: { rollup },
+        extraPrs: nestedPrs.prs,
+        extraPrTargets: nestedPrs.prTargets,
+        flags,
       }));
       if (!collapsed && hasChildren) {
         rows.push(...this.renderNestedSpaceChildren(
-          child.id, baseDepth + 1, [...leadLines, isLast ? "" : "│"], childrenByParent, idx, activityBySpace, now, t, ui, visited,
+          child.id, baseDepth + 1, [...leadLines, isLast ? "" : "│"], childrenByParent, idx, activityBySpace, now, t, ui, visited, flags, leftPadPx,
         ));
       }
     });
@@ -1467,7 +1885,7 @@ export default class FeatureSpaces extends View {
   }
 
   folderRow(folder, options, t, ui) {
-    const { depth = 0, lines = [], childSpaces = [], collapsed = false, attention = null, prs = [], prTargets = [], activityAt = null, now = Date.now() } = options;
+    const { depth = 0, lines = [], childSpaces = [], collapsed = false, attention = null, prs = [], prTargets = [], activityAt = null, now = Date.now(), followUp = null } = options;
     const color = ui.folderColors[folder.id] ?? null;
     const pinned = ui.pinnedFolders.includes(folder.id);
     const editing = this.renaming?.kind === "folder" && this.renaming.id === folder.id;
@@ -1478,6 +1896,11 @@ export default class FeatureSpaces extends View {
     const bell = this.attentionBell(`folder-bell-${folder.id}`, attention, t);
     const spinner = this.workingSpinner(`folder-spin-${folder.id}`, attention, t);
     const age = this.activityAge(activityAt, now, t);
+    const followBadges = this.followUpBadges(`folder-fu-${folder.id}`, {
+      rollup: followUp?.rollup ?? null,
+      showScheduledRollup: collapsed,
+      now,
+    }, t);
     const pr = this.prBadge(
       `folder-pr-${folder.id}`,
       folder.name,
@@ -1519,6 +1942,7 @@ export default class FeatureSpaces extends View {
           .child(div().min_w(0).truncate().font_medium().child(folder.name))
           .child(div().flex_none().text_color(t.dim).text_size(10.5).child(String(childSpaces.length))))
       .when(Boolean(pr), (el) => el.child(pr))
+      .children(followBadges)
       .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
       .when(Boolean(age), (el) => el.child(age))
       .when(Boolean(bell), (el) => el.child(bell))
@@ -1587,12 +2011,16 @@ export default class FeatureSpaces extends View {
         featureChildrenMap.set(parentId, list);
       }
     }
+    if (this.spacesAutoShrunk && !checking() && Date.now() > this.ignoreSpacesExpandUntil) {
+      const spacesNode = findLayoutNode(layout(), "spaces");
+      if (spacesNode?.size && (spacesNode.size.weight !== undefined || (typeof spacesNode.size.px === "number" && spacesNode.size.px > COLLAPSED_SPACES_PX + 24))) {
+        this.spacesAutoShrunk = false;
+        try { localStorage.setItem(SPACES_AUTO_SHRUNK_KEY, "false"); } catch {}
+      }
+    }
+
     const assigned = new Set();
     const rows = [];
-    rows.push(h_flex().h(28).flex_none().px(8).items_center().text_size(10.5).text_color(t.dim)
-      .child(div().flex_1().child("FEATURE GROUPS"))
-      .child(button("feature-new", "+ feature", t, () => this.openForm("feature"), "Create a feature group")));
-
     const featureSpaceMap = new Map();
     for (const feature of this.features) {
       const ids = [];
@@ -1632,9 +2060,45 @@ export default class FeatureSpaces extends View {
       featureSpaceMap.set(feature.id, ids);
     }
 
-    const orderedFeatures = featureTree(this.features, ui.featureParents, pinnedFeatures, this.collapsed, ui.featureOrder);
+    const featuresCollapsed = this.collapsedSections.has("features");
+    const featureSectionSpaceIds = featuresCollapsed ? [...featureSpaceMap.values()].flat() : [];
+    const featureSectionAttention = featuresCollapsed ? idx.attentionFor(featureSectionSpaceIds) : null;
+    const featureSectionRollup = featuresCollapsed ? summarizeFollowUps([
+      ...this.features.map((feature) => ui.featureFollowUps[feature.id]),
+      ...featureSectionSpaceIds.map((id) => ui.spaceFollowUps[id]),
+    ], now) : null;
+    const featureSectionFollowBadges = featuresCollapsed
+      ? this.followUpBadges("section-features-fu", { rollup: featureSectionRollup, showScheduledRollup: true, now }, t)
+      : [];
+    const featureSectionBell = featuresCollapsed ? this.attentionBell("section-features-bell", featureSectionAttention, t) : null;
+    const featureSectionSpinner = featuresCollapsed ? this.workingSpinner("section-features-spin", featureSectionAttention, t) : null;
+
+    rows.push(h_flex().h(28).flex_none().px(4).gap(4).items_center().text_size(10.5).text_color(t.dim)
+      .child(
+        h_flex().id("section-features-toggle").flex_1().min_w(0).h(24).px(4).gap(5).items_center()
+          .rounded(6).cursor_pointer().hover((style) => style.bg(t.hover).text_color(t.foreground))
+          .tooltip(featuresCollapsed ? "Expand Feature groups" : "Collapse Feature groups")
+          .on_click((_event, cx) => this.toggleSection("features", cx))
+          .child(svg(`mods/workspace-chrome/chevron-${featuresCollapsed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+          .child(div().min_w(0).truncate().child(`FEATURE GROUPS${this.features.length ? ` (${this.features.length})` : ""}`)),
+      )
+      .children(featureSectionFollowBadges)
+      .when(Boolean(featureSectionBell), (el) => el.child(featureSectionBell))
+      .when(Boolean(featureSectionSpinner), (el) => el.child(featureSectionSpinner))
+      .child(button("feature-new", "+ feature", t, () => this.openForm("feature"), "Create a feature group")));
+
+    const flags = featureSpaceLayoutFlags(layoutOptions());
+    const orderedFeatures = featuresCollapsed
+      ? []
+      : featureTree(this.features, ui.featureParents, pinnedFeatures, this.collapsed, ui.featureOrder);
     this.visibleFeatureIds = orderedFeatures.map((entry) => entry.feature.id);
+
+    // build a nested tree of cards so sub-features visually live inside their parent card with a left guide rail
+    const rootCards = [];
+    const cardStack = [];
     for (const { feature, depth, lines } of orderedFeatures) {
+      const collapsed = this.collapsed.has(feature.id);
+      const showRollups = collapsed || !flags.collapseOnlyRollups;
       const worktrees = [...new Set((feature.worktrees ?? []).map(normalizePath).filter(Boolean))];
       const color = ui.featureColors[feature.id] ?? null;
       const issue = ui.featureIssues[feature.id] ?? null;
@@ -1648,30 +2112,56 @@ export default class FeatureSpaces extends View {
         ...(featureSpaceMap.get(feature.id) ?? []),
         ...childFeatureIds.flatMap((id) => featureSpaceMap.get(id) ?? []),
       ];
-      const groupAttention = idx.attentionFor(groupSpaceIds);
-      const groupActivityAt = latestActivityForSpaces(groupSpaceIds, activityBySpace);
-      const prFeatures = [feature, ...childFeatureIds.map((id) => featuresById.get(id)).filter(Boolean)];
+      const groupAttention = showRollups ? idx.attentionFor(groupSpaceIds) : null;
+      const groupActivityAt = showRollups ? latestActivityForSpaces(groupSpaceIds, activityBySpace) : null;
       const groupPrs = [];
-      const seenPrUrls = new Set();
       const groupPrTargets = [];
-      for (const item of prFeatures) {
-        for (const path of item.worktrees ?? []) {
-          const branch = this.worktreeDetails.get(pathKey(path))?.branch;
-          if (shouldCheckBranchPR(branch)) {
-            groupPrTargets.push({ key: pathKey(path), path: normalizePath(path), branch });
-          }
-          const pr = this.pullRequestForPath(path, branch);
-          if (pr && !seenPrUrls.has(pr.url)) {
-            seenPrUrls.add(pr.url);
-            groupPrs.push(pr);
+      if (showRollups) {
+        const prFeatures = [feature, ...childFeatureIds.map((id) => featuresById.get(id)).filter(Boolean)];
+        const seenPrUrls = new Set();
+        for (const item of prFeatures) {
+          for (const path of item.worktrees ?? []) {
+            const branch = this.worktreeDetails.get(pathKey(path))?.branch;
+            if (shouldCheckBranchPR(branch)) {
+              groupPrTargets.push({ key: pathKey(path), path: normalizePath(path), branch });
+            }
+            const pr = this.pullRequestForPath(path, branch);
+            if (pr && !seenPrUrls.has(pr.url)) {
+              seenPrUrls.add(pr.url);
+              groupPrs.push(pr);
+            }
           }
         }
+        // include PRs from spaces nested under this feature group or its worktrees
+        this.collectPullRequestsForSpaces(groupSpaceIds, idx, groupPrs, groupPrTargets, seenPrUrls);
       }
       const directFeatureChildren = childrenByParent.get(feature.id) ?? [];
-      rows.push(this.groupHeader(
-        feature, worktrees.length + directFeatureChildren.length, t, depth, lines, color, pinnedFeatures.has(feature.id), issue, groupAttention, groupPrs, groupPrTargets, groupActivityAt, now,
-      ));
-      if (this.collapsed.has(feature.id)) continue;
+      const groupFollowUpRollup = showRollups ? summarizeFollowUps([
+        ...childFeatureIds.map((id) => ui.featureFollowUps[id]),
+        ...groupSpaceIds.map((id) => ui.spaceFollowUps[id]),
+      ], now) : null;
+
+      while (cardStack.length && cardStack[cardStack.length - 1].depth >= depth) {
+        cardStack.pop();
+      }
+      const card = {
+        id: feature.id,
+        depth,
+        collapsed,
+        color,
+        header: this.groupHeader(
+          feature, worktrees.length + directFeatureChildren.length, t, depth, lines, color, pinnedFeatures.has(feature.id), issue, groupAttention, groupPrs, groupPrTargets, groupActivityAt, now,
+          { own: ui.featureFollowUps[feature.id] ?? null, rollup: groupFollowUpRollup },
+        ),
+        bodyRows: [],
+        childCards: [],
+      };
+      if (cardStack.length) cardStack[cardStack.length - 1].childCards.push(card);
+      else rootCards.push(card);
+      cardStack.push(card);
+
+      if (collapsed) continue;
+      const nestedChildLeftPad = depth > 0 ? 10 : 24;
       if (multiRepository) {
         const isCreating = this.creatingContext.has(feature.id);
         const contextChildSpaces = contextSpace ? (childrenByParent.get(contextSpace.id) ?? []).filter((child) => child.id !== contextSpace.id) : [];
@@ -1680,7 +2170,9 @@ export default class FeatureSpaces extends View {
         const contextNestedIds = contextSpace && contextCollapsed ? collectDescendantIds(contextSpace.id, childrenByParent) : [];
         const contextAttention = contextSpace ? idx.attentionFor([contextSpace.id, ...contextNestedIds]) : null;
         const contextActivityAt = contextSpace ? latestActivityForSpaces([contextSpace.id, ...contextNestedIds], activityBySpace) : null;
-        rows.push(this.featureRow(
+        const contextRollup = contextNestedIds.length ? summarizeFollowUps(contextNestedIds.map((id) => ui.spaceFollowUps[id]), now) : null;
+        const contextNestedPrs = contextNestedIds.length ? this.collectPullRequestsForSpaces(contextNestedIds, idx) : { prs: [], prTargets: [] };
+        card.bodyRows.push(this.featureRow(
           feature,
           isCreating ? "setting up shared context…" : "shared context",
           rootPath,
@@ -1691,11 +2183,24 @@ export default class FeatureSpaces extends View {
             if (rootPath && contextSpace) run("space.select", { id: contextSpace.id });
             else cx.spawn(async (cx) => this.openContext(feature, cx));
           },
-          { icon: "folder", depth, hasChildren: contextHasChildren, collapsed: contextCollapsed, attention: contextAttention, activityAt: contextActivityAt, now },
+          {
+            icon: "folder",
+            depth,
+            hasChildren: contextHasChildren,
+            collapsed: contextCollapsed,
+            attention: contextAttention,
+            extraPrs: contextNestedPrs.prs,
+            extraPrTargets: contextNestedPrs.prTargets,
+            activityAt: contextActivityAt,
+            now,
+            followUp: { rollup: contextRollup },
+            agentSummary: contextSpace ? idx.agentSummaryFor(contextSpace.id) : null,
+            flags,
+          },
         ));
         if (contextSpace && contextHasChildren && !contextCollapsed) {
-          rows.push(...this.renderNestedSpaceChildren(
-            contextSpace.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([contextSpace.id]),
+          card.bodyRows.push(...this.renderNestedSpaceChildren(
+            contextSpace.id, 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([contextSpace.id]), flags, nestedChildLeftPad,
           ));
         }
       }
@@ -1709,8 +2214,10 @@ export default class FeatureSpaces extends View {
         const memberNestedIds = space && spaceCollapsed ? collectDescendantIds(space.id, childrenByParent) : [];
         const memberAttention = space ? idx.attentionFor([space.id, ...memberNestedIds]) : null;
         const memberActivityAt = space ? latestActivityForSpaces([space.id, ...memberNestedIds], activityBySpace) : null;
+        const memberRollup = memberNestedIds.length ? summarizeFollowUps(memberNestedIds.map((id) => ui.spaceFollowUps[id]), now) : null;
+        const memberNestedPrs = memberNestedIds.length ? this.collectPullRequestsForSpaces(memberNestedIds, idx) : { prs: [], prTargets: [] };
         const memberPr = this.pullRequestForPath(path, branch);
-        rows.push(this.featureRow(feature, label, path, space, t, () => {
+        card.bodyRows.push(this.featureRow(feature, label, path, space, t, () => {
           if (space) run("space.select", { id: space.id });
           else run("space.new", { name: label, folder: path, ...newSpaceAgentArgs(layoutOptions()) });
         }, {
@@ -1720,21 +2227,57 @@ export default class FeatureSpaces extends View {
           collapsed: spaceCollapsed,
           attention: memberAttention,
           pullRequest: memberPr,
+          extraPrs: memberNestedPrs.prs,
+          extraPrTargets: memberNestedPrs.prTargets,
           branch,
           activityAt: memberActivityAt,
           now,
+          followUp: { rollup: memberRollup },
+          agentSummary: space ? idx.agentSummaryFor(space.id) : null,
+          flags,
         }));
         if (space && hasChildren && !spaceCollapsed) {
-          rows.push(...this.renderNestedSpaceChildren(
-            space.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([space.id]),
+          card.bodyRows.push(...this.renderNestedSpaceChildren(
+            space.id, 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([space.id]), flags, nestedChildLeftPad,
           ));
         }
       }
       if (directFeatureChildren.length) {
-        rows.push(...this.renderNestedSpaceChildren(
-          feature.id, depth + 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([feature.id]),
+        card.bodyRows.push(...this.renderNestedSpaceChildren(
+          feature.id, 1, [], childrenByParent, idx, activityBySpace, now, t, ui, new Set([feature.id]), flags, depth > 0 ? 6 : 20,
         ));
       }
+    }
+
+    const renderFeatureCard = (card) => {
+      const hasContent = !card.collapsed && (card.bodyRows.length > 0 || card.childCards.length > 0);
+      if (card.depth === 0) {
+        return v_flex().id(`feature-card-${card.id}`).mb(6).px(3).py(card.collapsed ? 2 : 4).gap(1).flex_none()
+          .rounded(9).border_1().border_color(t.border).bg(t.surface)
+          .child(card.header)
+          .when(hasContent, (el) => el
+            .child(div().h(1).mx(6).my(2).flex_none().bg(t.border).opacity(0.7))
+            .children(card.bodyRows)
+            .children(card.childCards.map(renderFeatureCard)));
+      }
+      const railColor = card.color ? `${card.color}66` : t.input;
+      const cardBg = card.depth % 2 === 1 ? t.chrome : t.surface;
+      return v_flex().id(`feature-card-${card.id}`)
+        .ml(card.depth === 1 ? 14 : 6).mr(2).mt(4).mb(2)
+        .px(3).py(card.collapsed ? 2 : 3).gap(1).flex_none()
+        .rounded(7).border_1().border_color(t.border).bg(cardBg)
+        .child(card.header)
+        .when(hasContent, (el) => el.child(
+          v_flex().id(`feature-card-body-${card.id}`)
+            .ml(11).pl(6).mt(1).py(1).gap(1).flex_none()
+            .border_l(1.5).border_color(railColor)
+            .children(card.bodyRows)
+            .children(card.childCards.map(renderFeatureCard)),
+        ));
+    };
+
+    for (const card of rootCards) {
+      rows.push(renderFeatureCard(card));
     }
 
     const otherSpaces = allSpaces.filter((space) => !assigned.has(space.id));
@@ -1750,7 +2293,8 @@ export default class FeatureSpaces extends View {
         otherChildrenMap.set(parentId, list);
       }
     }
-    const orderedOther = otherSpacesTree({
+    const otherCollapsed = this.collapsedSections.has("other");
+    const orderedOther = otherCollapsed ? [] : otherSpacesTree({
       spaces: otherSpaces,
       folders: ui.spaceFolders,
       spaceParents: ui.spaceParents,
@@ -1761,10 +2305,31 @@ export default class FeatureSpaces extends View {
     });
     this.visibleOtherIds = orderedOther.map((node) => node.id);
 
-    const dropRootTop = this.isDropMatch("other", "root-top", null, "before");
-    rows.push(h_flex().relative().h(28).mt(7).flex_none().px(8).gap(4).items_center().text_size(10.5).text_color(t.dim)
-      .on_mouse_move((event, cx) => this.hoverDrop("other", "root-top", null, event, cx, { fixedPosition: "before" }))
-      .child(div().flex_1().min_w(0).truncate().child(`OTHER SPACES${otherSpaces.length ? ` (${otherSpaces.length})` : ""}`))
+    const otherSectionIds = otherCollapsed ? [...otherSpaceIds] : [];
+    const otherSectionAttention = otherCollapsed ? idx.attentionFor(otherSectionIds) : null;
+    const otherSectionRollup = otherCollapsed
+      ? summarizeFollowUps(otherSectionIds.map((id) => ui.spaceFollowUps[id]), now)
+      : null;
+    const otherSectionFollowBadges = otherCollapsed
+      ? this.followUpBadges("section-other-fu", { rollup: otherSectionRollup, showScheduledRollup: true, now }, t)
+      : [];
+    const otherSectionBell = otherCollapsed ? this.attentionBell("section-other-bell", otherSectionAttention, t) : null;
+    const otherSectionSpinner = otherCollapsed ? this.workingSpinner("section-other-spin", otherSectionAttention, t) : null;
+
+    const dropRootTop = !otherCollapsed && this.isDropMatch("other", "root-top", null, "before");
+    rows.push(h_flex().relative().h(28).mt(7).flex_none().px(4).gap(4).items_center().text_size(10.5).text_color(t.dim)
+      .when(!otherCollapsed, (el) => el.on_mouse_move((event, cx) => this.hoverDrop("other", "root-top", null, event, cx, { fixedPosition: "before" })))
+      .child(
+        h_flex().id("section-other-toggle").flex_1().min_w(0).h(24).px(4).gap(5).items_center()
+          .rounded(6).cursor_pointer().hover((style) => style.bg(t.hover).text_color(t.foreground))
+          .tooltip(otherCollapsed ? "Expand Other spaces" : "Collapse Other spaces")
+          .on_click((_event, cx) => this.toggleSection("other", cx))
+          .child(svg(`mods/workspace-chrome/chevron-${otherCollapsed ? "right" : "down"}.svg`).size(11).flex_none().text_color(t.dim))
+          .child(div().min_w(0).truncate().child(`OTHER SPACES${otherSpaces.length ? ` (${otherSpaces.length})` : ""}`)),
+      )
+      .children(otherSectionFollowBadges)
+      .when(Boolean(otherSectionBell), (el) => el.child(otherSectionBell))
+      .when(Boolean(otherSectionSpinner), (el) => el.child(otherSectionSpinner))
       .child(button("folder-new", "+ folder", t, () => this.openCreateFolder(), "Create a folder to group spaces"))
       .child(button("space-new-pr", "+ PR", t, () => this.openForm("space", { initialSource: "pr" }), "Create a space from an existing GitHub PR"))
       .child(button("space-new", "+ space", t, () => this.openForm("space"), "Create a regular space from a repository or folder"))
@@ -1774,26 +2339,30 @@ export default class FeatureSpaces extends View {
       if (node.kind === "folder") {
         const folder = node.folder;
         const collapsed = this.collapsedSpaces.has(folder.id);
+        const showRollups = collapsed || !flags.collapseOnlyRollups;
         const childSpaceIds = collectDescendantIds(folder.id, otherChildrenMap, otherSpaceIds);
         const childSpaces = childSpaceIds.map((id) => otherSpacesById.get(id)).filter(Boolean);
-        const attention = idx.attentionFor(childSpaceIds);
-        const activityAt = latestActivityForSpaces(childSpaceIds, activityBySpace);
+        const attention = showRollups ? idx.attentionFor(childSpaceIds) : null;
+        const activityAt = showRollups ? latestActivityForSpaces(childSpaceIds, activityBySpace) : null;
         const folderPrs = [];
-        const seenPrUrls = new Set();
         const folderPrTargets = [];
-        for (const child of childSpaces) {
-          if (child.machine) continue;
-          const location = idx.placeFor(child) || child.folder;
-          const branch = idx.branchFor(child);
-          if (shouldCheckBranchPR(branch)) {
-            folderPrTargets.push({ key: pathKey(location), path: normalizePath(location), branch });
-          }
-          const pr = this.pullRequestForPath(location, branch);
-          if (pr && !seenPrUrls.has(pr.url)) {
-            seenPrUrls.add(pr.url);
-            folderPrs.push(pr);
+        if (showRollups) {
+          const seenPrUrls = new Set();
+          for (const child of childSpaces) {
+            if (child.machine) continue;
+            const location = idx.placeFor(child) || child.folder;
+            const branch = idx.branchFor(child);
+            if (shouldCheckBranchPR(branch)) {
+              folderPrTargets.push({ key: pathKey(location), path: normalizePath(location), branch });
+            }
+            const pr = this.pullRequestForPath(location, branch);
+            if (pr && !seenPrUrls.has(pr.url)) {
+              seenPrUrls.add(pr.url);
+              folderPrs.push(pr);
+            }
           }
         }
+        const folderRollup = showRollups ? summarizeFollowUps(childSpaceIds.map((id) => ui.spaceFollowUps[id]), now) : null;
         rows.push(this.folderRow(folder, {
           depth: node.depth,
           lines: node.lines,
@@ -1804,6 +2373,7 @@ export default class FeatureSpaces extends View {
           prTargets: folderPrTargets,
           activityAt,
           now,
+          followUp: { rollup: folderRollup },
         }, t, ui));
         if (!collapsed && !node.hasChildren) {
           rows.push(this.emptyFolderRow(folder, node.depth, t));
@@ -1815,6 +2385,8 @@ export default class FeatureSpaces extends View {
       const nestedIds = collapsed ? collectDescendantIds(space.id, otherChildrenMap, otherSpaceIds) : [];
       const attention = idx.attentionFor([space.id, ...nestedIds]);
       const activityAt = latestActivityForSpaces([space.id, ...nestedIds], activityBySpace);
+      const rollup = nestedIds.length ? summarizeFollowUps(nestedIds.map((id) => ui.spaceFollowUps[id]), now) : null;
+      const nestedPrs = nestedIds.length ? this.collectPullRequestsForSpaces(nestedIds, idx) : { prs: [], prTargets: [] };
       rows.push(this.spaceRow(space, idx, t, ui, {
         depth: node.depth,
         lines: node.lines,
@@ -1823,13 +2395,19 @@ export default class FeatureSpaces extends View {
         attention,
         activityAt,
         now,
+        followUp: { rollup },
+        extraPrs: nestedPrs.prs,
+        extraPrTargets: nestedPrs.prTargets,
+        flags,
       }));
     }
 
-    const dropRootBottom = this.isDropMatch("other", "root-bottom", null, "after");
-    rows.push(div().relative().h(20).flex_none()
-      .on_mouse_move((event, cx) => this.hoverDrop("other", "root-bottom", null, event, cx, { fixedPosition: "after" }))
-      .when(dropRootBottom, (el) => el.child(dropLine("before", t))));
+    if (!otherCollapsed) {
+      const dropRootBottom = this.isDropMatch("other", "root-bottom", null, "after");
+      rows.push(div().relative().h(20).flex_none()
+        .on_mouse_move((event, cx) => this.hoverDrop("other", "root-bottom", null, event, cx, { fixedPosition: "after" }))
+        .when(dropRootBottom, (el) => el.child(dropLine("before", t))));
+    }
 
     if (this.error) rows.push(div().px(8).py(6).text_size(10).text_color(t.blocked).child(`feature state unavailable: ${this.error}`));
     else if (!this.features.length && this.loading) rows.push(div().px(8).py(6).text_size(11).text_color(t.dim).child("Loading feature groups…"));
@@ -1857,7 +2435,8 @@ export default class FeatureSpaces extends View {
   spaceRow(space, idx, t, ui, options = {}) {
     const {
       depth = 0, lines = [], hasChildren = false, collapsed = false,
-      attention = null, activityAt = null, now = Date.now(), extraIndentPx = 0, draggable = true,
+      attention = null, activityAt = null, now = Date.now(), extraIndentPx = 0, leftPadPx = null, draggable = true,
+      followUp = null, extraPrs = [], extraPrTargets = [], flags = featureSpaceLayoutFlags(),
     } = options;
     const path = idx.placeFor(space) || space.folder;
     this.visibleSpaceIds.push(space.id);
@@ -1873,20 +2452,75 @@ export default class FeatureSpaces extends View {
     const dropAfter = draggable && this.isDropMatch("other", "space", space.id, "after");
     const bell = this.attentionBell(`space-bell-${space.id}`, attention, t);
     const spinner = this.workingSpinner(`space-spin-${space.id}`, attention, t);
+    const agentSummary = idx.agentSummaryFor(space.id);
+    const agentDot = flags.showAgentIndicator && agentSummary && !bell && !spinner
+      ? this.agentIndicator(`space-agent-${space.id}`, agentSummary, t)
+      : null;
+    const showSummary = flags.showAgentSummary && Boolean(agentSummary);
+    const summaryLine = showSummary
+      ? this.agentSummaryRow(`space-summary-${space.id}`, agentSummary, (hasChildren ? 20 : 0) + 22, t)
+      : null;
     const age = this.activityAge(activityAt, now, t);
+    const followBadges = this.followUpBadges(`space-fu-${space.id}`, {
+      targetType: "space",
+      target: space,
+      own: ui.spaceFollowUps[space.id] ?? null,
+      rollup: followUp?.rollup ?? null,
+      showScheduledRollup: collapsed,
+      now,
+    }, t);
     const pullRequest = !space.machine ? this.pullRequestForPath(path, branch) : null;
-    const pr = pullRequest ? this.prBadge(
+    const spacePrs = [];
+    const seenSpacePrUrls = new Set();
+    if (pullRequest) {
+      spacePrs.push(pullRequest);
+      seenSpacePrUrls.add(pullRequest.url);
+    }
+    for (const item of extraPrs) {
+      if (item && !seenSpacePrUrls.has(item.url)) {
+        seenSpacePrUrls.add(item.url);
+        spacePrs.push(item);
+      }
+    }
+    const spacePrTargets = [
+      ...(branch ? [{ key: pathKey(path), path: normalizePath(path), branch }] : []),
+      ...extraPrTargets,
+    ];
+    const pr = spacePrs.length ? this.prBadge(
       `space-pr-${space.id}`,
       space.name,
-      branch || pullRequest.headRefName || "",
-      [pullRequest],
-      branch ? [{ key: pathKey(path), path: normalizePath(path), branch }] : [],
+      branch || spacePrs[0]?.headRefName || "",
+      spacePrs,
+      spacePrTargets,
       t,
     ) : null;
     // nested rows align their tree guide directly underneath the parent's icon/avatar
-    const leftPad = (depth > 0 ? 28 : 8) + extraIndentPx;
-    return h_flex().relative().id(`other-space-${space.id}`).h(28).flex_none()
-      .pl(leftPad).pr(8).gap(6).items_center()
+    const leftPad = leftPadPx ?? ((depth > 0 ? 24 : 8) + extraIndentPx);
+    const topLine = h_flex().h(showSummary ? 22 : 26).gap(6).items_center().min_w(0)
+      .when(hasChildren, (el) => el.child(
+        h_flex().id(`space-toggle-${space.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
+          .hover((style) => style.bg(t.hover))
+          .on_mouse_down("left", stopEvent)
+          .on_click((_event, cx) => { cx.stop_propagation(); this.toggleSpace(space.id, cx); })
+          .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(10).text_color(t.dim)),
+      ))
+      .child(
+        h_flex().size(16).flex_none().rounded(5).items_center().justify_center()
+          .bg(multiSelected ? t.accent : color)
+          .text_size(9).text_color(multiSelected ? t.accent_foreground : "#ffffff")
+          .child(multiSelected ? svg("mods/workspace-chrome/check.svg").size(10).text_color(t.accent_foreground) : (space.name[0] ?? "?").toUpperCase()),
+      )
+      .child(editing ? this.inlineRenameBox(t) : div().flex_1().min_w(0).truncate().child(space.name))
+      .when(Boolean(pr), (el) => el.child(pr))
+      .children(followBadges)
+      .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
+      .when(Boolean(age), (el) => el.child(age))
+      .when(Boolean(bell), (el) => el.child(bell))
+      .when(Boolean(spinner), (el) => el.child(spinner))
+      .when(Boolean(agentDot), (el) => el.child(agentDot));
+
+    return h_flex().relative().id(`other-space-${space.id}`).flex_none()
+      .pl(leftPad).pr(8).items_stretch()
       .rounded(7).border_1().border_color(multiSelected ? t.accent : `${t.chrome}00`)
       .cursor_pointer().text_size(12).text_color(space.active || multiSelected ? t.foreground : t.dim)
       .when(space.active || multiSelected, (el) => el.bg(t.selected))
@@ -1907,26 +2541,12 @@ export default class FeatureSpaces extends View {
         run("space.select", { id: space.id });
       })
       .on_mouse_down("right", (event, cx) => this.handleSpaceContextMenu(space, path, event, cx))
-      .children(treeGuides(lines, t))
-      .when(hasChildren, (el) => el.child(
-        h_flex().id(`space-toggle-${space.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
-          .hover((style) => style.bg(t.hover))
-          .on_mouse_down("left", stopEvent)
-          .on_click((_event, cx) => { cx.stop_propagation(); this.toggleSpace(space.id, cx); })
-          .child(svg(`mods/workspace-chrome/chevron-${collapsed ? "right" : "down"}.svg`).size(10).text_color(t.dim)),
-      ))
+      .children(treeGuides(lines, t, showSummary ? 45 : 28))
       .child(
-        h_flex().size(16).flex_none().rounded(5).items_center().justify_center()
-          .bg(multiSelected ? t.accent : color)
-          .text_size(9).text_color(multiSelected ? t.accent_foreground : "#ffffff")
-          .child(multiSelected ? svg("mods/workspace-chrome/check.svg").size(10).text_color(t.accent_foreground) : (space.name[0] ?? "?").toUpperCase()),
+        v_flex().flex_1().min_w(0).py(showSummary ? 3 : 1)
+          .child(topLine)
+          .when(Boolean(summaryLine), (el) => el.child(summaryLine)),
       )
-      .child(editing ? this.inlineRenameBox(t) : div().flex_1().min_w(0).truncate().child(space.name))
-      .when(Boolean(pr), (el) => el.child(pr))
-      .when(pinned, (el) => el.child(svg("mods/workspace-chrome/pin.svg").size(10).text_color(t.dim)))
-      .when(Boolean(age), (el) => el.child(age))
-      .when(Boolean(bell), (el) => el.child(bell))
-      .when(Boolean(spinner), (el) => el.child(spinner))
       .when(dropBefore, (el) => el.child(dropLine("before", t)))
       .when(dropAfter, (el) => el.child(dropLine("after", t)));
   }
